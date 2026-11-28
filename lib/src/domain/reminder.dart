@@ -32,7 +32,9 @@ enum ReminderState {
   scheduled('scheduled'),
   due('due'),
   snoozed('snoozed'),
-  completed('completed');
+  completed('completed'),
+  archived('archived'),
+  deleted('deleted');
 
   const ReminderState(this.storageKey);
 
@@ -174,6 +176,8 @@ class Reminder {
     this.nagsSentCount = 0,
     this.nextNagAt,
     this.alarmRinging = false,
+    this.deletedAt,
+    this.preDeleteState,
     this.scheduleRule,
     required this.createdAt,
     required this.updatedAt,
@@ -196,6 +200,8 @@ class Reminder {
   final int nagsSentCount;
   final DateTime? nextNagAt;
   final bool alarmRinging;
+  final DateTime? deletedAt;
+  final ReminderState? preDeleteState;
   final ScheduleRule? scheduleRule;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -239,6 +245,10 @@ class Reminder {
     DateTime? nextNagAt,
     bool clearNextNagAt = false,
     bool? alarmRinging,
+    DateTime? deletedAt,
+    bool clearDeletedAt = false,
+    ReminderState? preDeleteState,
+    bool clearPreDeleteState = false,
     ScheduleRule? scheduleRule,
     bool clearScheduleRule = false,
     DateTime? updatedAt,
@@ -265,6 +275,10 @@ class Reminder {
       nagsSentCount: nagsSentCount ?? this.nagsSentCount,
       nextNagAt: clearNextNagAt ? null : (nextNagAt ?? this.nextNagAt),
       alarmRinging: alarmRinging ?? this.alarmRinging,
+      deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
+      preDeleteState: clearPreDeleteState
+          ? null
+          : (preDeleteState ?? this.preDeleteState),
       scheduleRule: clearScheduleRule
           ? null
           : (scheduleRule ?? this.scheduleRule),
@@ -295,6 +309,8 @@ class Reminder {
       'nags_sent_count': nagsSentCount,
       'next_nag_at': nextNagAt?.millisecondsSinceEpoch,
       'alarm_ringing': alarmRinging ? 1 : 0,
+      'deleted_at': deletedAt?.millisecondsSinceEpoch,
+      'pre_delete_state': preDeleteState?.storageKey,
       'created_at': createdAt.millisecondsSinceEpoch,
       'updated_at': updatedAt.millisecondsSinceEpoch,
     };
@@ -308,6 +324,8 @@ class Reminder {
     final nextOccMillis = map['next_occurrence_at'] as int?;
     final snoozedMillis = map['snoozed_until'] as int?;
     final nextNagMillis = map['next_nag_at'] as int?;
+    final deletedMillis = map['deleted_at'] as int?;
+    final rawPreDelete = map['pre_delete_state'] as String?;
     final nagMinutes = map['follow_up_nag_minutes'] as int?;
     final nagMax =
         (map['follow_up_nag_max_count'] as int?) ??
@@ -344,6 +362,12 @@ class Reminder {
           ? null
           : DateTime.fromMillisecondsSinceEpoch(nextNagMillis),
       alarmRinging: ((map['alarm_ringing'] as int?) ?? 0) == 1,
+      deletedAt: deletedMillis == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(deletedMillis),
+      preDeleteState: rawPreDelete == null
+          ? null
+          : ReminderState.fromStorageKey(rawPreDelete),
       scheduleRule: scheduleRule,
       createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at']! as int),
       updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at']! as int),

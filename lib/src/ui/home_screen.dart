@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../application/reminder_coordinator.dart';
 import '../domain/reminder.dart';
 import 'alarm_queue_card.dart';
+import 'history_trash_screen.dart';
 import 'quick_create_sheet.dart';
 import 'quiet_hours_sheet.dart';
 import 'time_formatting.dart';
@@ -53,14 +54,52 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _openQuickCreate(BuildContext context, {Reminder? existing}) {
-    showModalBottomSheet<void>(
+  Future<void> _openQuickCreate(
+    BuildContext context, {
+    Reminder? existing,
+  }) async {
+    final result = await showModalBottomSheet<QuickSheetResult>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => QuickCreateSheet(
         coordinator: widget.coordinator,
         existing: existing,
+      ),
+    );
+    if (!context.mounted || existing == null || result == null) {
+      return;
+    }
+    if (result == QuickSheetResult.archived) {
+      await widget.coordinator.archiveReminder(existing.id);
+    } else if (result == QuickSheetResult.deleted) {
+      await widget.coordinator.deleteReminder(existing.id);
+      if (!context.mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            backgroundColor: TooDooColors.surfaceElevated,
+            content: Text(
+              'Moved "${existing.title}" to Trash',
+              style: const TextStyle(color: TooDooColors.textPrimary),
+            ),
+            action: SnackBarAction(
+              label: 'Undo',
+              textColor: Theme.of(context).colorScheme.primary,
+              onPressed: () => widget.coordinator.restoreReminder(existing.id),
+            ),
+          ),
+        );
+    }
+  }
+
+  void _openHistory(BuildContext context) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HistoryTrashScreen(coordinator: widget.coordinator),
       ),
     );
   }
@@ -299,7 +338,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         },
       ),
       bottomNavigationBar: _BottomThumbBar(
-        onHistoryTap: () => _showPendingFeatureNotice(context, 'History'),
+        onHistoryTap: () => _openHistory(context),
         onSettingsTap: () => _showPendingFeatureNotice(context, 'Settings'),
         onAddTap: () => _openQuickCreate(context),
         onAssistantTap: () => _showPendingFeatureNotice(context, 'Assistant'),
@@ -600,6 +639,7 @@ class _BottomThumbBar extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             TextButton(
+              key: const Key('thumb_history_button'),
               onPressed: onHistoryTap,
               child: const Text(
                 'History',

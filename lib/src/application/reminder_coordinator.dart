@@ -7,6 +7,19 @@ import '../domain/quiet_hours.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
 
+/// Snapshot of resolved [History] records for UI presentation.
+class HistorySnapshot {
+  const HistorySnapshot({
+    required this.archivedOrCompletedReminders,
+    required this.completedOccurrences,
+    required this.titlesByReminderId,
+  });
+
+  final List<Reminder> archivedOrCompletedReminders;
+  final List<Occurrence> completedOccurrences;
+  final Map<String, String> titlesByReminderId;
+}
+
 /// Top-level application coordinator (Seam 1 entry point) managing Reminder
 /// lifecycle transitions, SQLite persistence, Follow-Up Nags, Quiet Hours,
 /// and native trigger/notification sync.
@@ -66,9 +79,10 @@ class ReminderCoordinator extends ChangeNotifier {
       .where((r) => r.kind == ReminderKind.recurring)
       .toList(growable: false);
 
-  /// Loads persisted reminders & Quiet Hours and fires any elapsed triggers.
+  /// Loads persisted reminders & Quiet Hours, purges expired Trash, and fires due triggers.
   Future<void> initialize() async {
     _quietHours = await _repository.loadQuietHours();
+    await purgeExpiredTrash();
     await _reloadTimeline();
     await fireDueReminders();
     notifyListeners();
@@ -326,9 +340,11 @@ class ReminderCoordinator extends ChangeNotifier {
     return _saveUpdatedReminder(updated, now);
   }
 
-  /// Evaluates scheduled, snoozed, coalescing, and Follow-Up Nag triggers.
+  /// Evaluates scheduled, snoozed, coalescing, and Follow-Up Nag triggers,
+  /// and purges expired Trash items older than 7 days.
   Future<void> fireDueReminders() async {
     final now = _clock.now();
+    await purgeExpiredTrash();
     final candidates = await _repository.listByStates([
       ReminderState.scheduled,
       ReminderState.snoozed,
@@ -440,6 +456,137 @@ class ReminderCoordinator extends ChangeNotifier {
     await _reloadTimeline();
     notifyListeners();
     return completed;
+  }
+
+  /// Manually retires a [Reminder] without marking it Completed, halting
+  /// triggers, Follow-Up Nags, and Sticky alerts while preserving History.
+  Future<Reminder> archiveReminder(String id) async {
+    final existing = await _requireReminder(id);
+    final now = _clock.now();
+    final archived = existing.copyWith(
+      state: ReminderState.archived,
+      clearSnoozedUntil: true,
+      clearNextOccurrenceAt: true,
+      missedCount: 0,
+      nagsSentCount: 0,
+      clearNextNagAt: true,
+      alarmRinging: false,
+      updatedAt: now,
+    );
+
+    await _repository.save(archived);
+    await _platformBridge.cancelTrigger(id);
+    await _clearNotificationsAndAudio(id);
+    await _reloadTimeline();
+    notifyListeners();
+    return archived;
+  }
+
+  /// Moves a [Reminder] to Deleted (7-day Trash), canceling active alerts.
+  Future<Reminder> deleteReminder(String id) async {
+    final existing = await _requireReminder(id);
+    final now = _clock.now();
+    final priorState = existing.state == ReminderState.deleted
+        ? (existing.preDeleteState ?? ReminderState.scheduled)
+        : existing.state;
+    final deleted = existing.copyWith(
+      state: ReminderState.deleted,
+      deletedAt: now,
+      preDeleteState: priorState,
+      nagsSentCount: 0,
+      clearNextNagAt: true,
+      alarmRinging: false,
+      updatedAt: now,
+    );
+
+    await _repository.save(deleted);
+    await _platformBridge.cancelTrigger(id);
+    await _clearNotificationsAndAudio(id);
+    await _reloadTimeline();
+    notifyListeners();
+    return deleted;
+  }
+
+  /// Restores a Deleted [Reminder] to its state prior to deletion.
+  Future<Reminder> restoreReminder(String id) async {
+    final existing = await _requireReminder(id);
+    final now = _clock.now();
+    final restoredState = existing.preDeleteState ?? ReminderState.scheduled;
+    final restored = existing.copyWith(
+      state: restoredState,
+      clearDeletedAt: true,
+      clearPreDeleteState: true,
+      alarmRinging:
+          restoredState == ReminderState.due &&
+          existing.alertMode == AlertMode.alarm &&
+          !_isAlarmDowngraded(existing.alertMode, now),
+      updatedAt: now,
+    );
+
+    await _repository.save(restored);
+    if (restored.state == ReminderState.scheduled ||
+        restored.state == ReminderState.snoozed) {
+      if (!restored.nextTriggerAt.isAfter(now)) {
+        await fireDueReminders();
+      } else {
+        await _schedulePlatformTrigger(restored);
+      }
+    } else if (restored.state == ReminderState.due) {
+      await _presentDueAlert(
+        restored,
+        silent: _isSilentDelivery(restored.alertMode, now),
+      );
+    }
+    await _reloadTimeline();
+    notifyListeners();
+    return (await _repository.findById(id)) ?? restored;
+  }
+
+  /// Permanently removes a [Reminder] from local SQLite storage.
+  Future<void> permanentlyDeleteReminder(String id) async {
+    await _platformBridge.cancelTrigger(id);
+    await _clearNotificationsAndAudio(id);
+    await _repository.deletePermanently(id);
+    await _reloadTimeline();
+    notifyListeners();
+  }
+
+  /// Purges Deleted [Reminder] records whose retention exceeded 7 days.
+  Future<int> purgeExpiredTrash() async {
+    final cutoff = _clock.now().subtract(const Duration(days: 7));
+    return _repository.purgeDeletedAtOrBefore(cutoff);
+  }
+
+  /// Loads Completed and Archived reminders alongside resolved Occurrences.
+  Future<HistorySnapshot> loadHistory() async {
+    final reminders = List<Reminder>.of(
+      await _repository.listByStates([
+        ReminderState.completed,
+        ReminderState.archived,
+      ]),
+    )..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    final occurrences = await _repository.listResolvedOccurrences();
+    final titles = await _repository.findTitlesByIds([
+      ...reminders.map((r) => r.id),
+      ...occurrences.map((o) => o.reminderId),
+    ]);
+    return HistorySnapshot(
+      archivedOrCompletedReminders: reminders,
+      completedOccurrences: occurrences,
+      titlesByReminderId: titles,
+    );
+  }
+
+  /// Loads Deleted [Reminder] items in Trash sorted newest-deleted first.
+  Future<List<Reminder>> loadTrash() async {
+    final trashed = List<Reminder>.of(
+      await _repository.listByStates([ReminderState.deleted]),
+    )..sort((a, b) {
+        final bTime = b.deletedAt ?? b.updatedAt;
+        final aTime = a.deletedAt ?? a.updatedAt;
+        return bTime.compareTo(aTime);
+      });
+    return trashed;
   }
 
   /// Recomputes `wall_clock` triggers when the device timezone offset changes.

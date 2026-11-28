@@ -3,7 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 /// Opens and migrates the app-private TooDoo SQLite database.
 class AppDatabase {
-  static const int currentVersion = 3;
+  static const int currentVersion = 4;
   static const String defaultFileName = 'toodoo.db';
 
   /// Opens the persistent on-device SQLite database.
@@ -13,6 +13,7 @@ class AppDatabase {
     return openDatabase(
       dbPath,
       version: currentVersion,
+      onConfigure: _onConfigure,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -27,10 +28,15 @@ class AppDatabase {
       path,
       options: OpenDatabaseOptions(
         version: currentVersion,
+        onConfigure: _onConfigure,
         onCreate: _onCreate,
         onUpgrade: _onUpgrade,
       ),
     );
+  }
+
+  static Future<void> _onConfigure(Database db) async {
+    await db.execute('PRAGMA foreign_keys = ON');
   }
 
   static Future<void> _onCreate(Database db, int version) async {
@@ -54,6 +60,8 @@ class AppDatabase {
         nags_sent_count INTEGER NOT NULL DEFAULT 0,
         next_nag_at INTEGER,
         alarm_ringing INTEGER NOT NULL DEFAULT 0,
+        deleted_at INTEGER,
+        pre_delete_state TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )
@@ -102,6 +110,14 @@ class AppDatabase {
         'ALTER TABLE reminders ADD COLUMN alarm_ringing INTEGER NOT NULL DEFAULT 0',
       );
       await _createV3Tables(db);
+    }
+    if (oldVersion < 4) {
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN deleted_at INTEGER',
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN pre_delete_state TEXT',
+      );
     }
   }
 

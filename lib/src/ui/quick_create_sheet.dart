@@ -8,6 +8,9 @@ import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
+/// Result returned when closing [QuickCreateSheet].
+enum QuickSheetResult { saved, archived, deleted }
+
 /// Bottom sheet for creating or editing Datetime, Countdown, or Recurring items.
 class QuickCreateSheet extends StatefulWidget {
   const QuickCreateSheet({
@@ -231,7 +234,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
           await _saveOneShot(title);
       }
       if (mounted) {
-        Navigator.of(context).pop();
+        Navigator.of(context).pop(QuickSheetResult.saved);
       }
     } on ArgumentError catch (err) {
       if (mounted) {
@@ -674,6 +677,44 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
             ),
             child: Text(isEditing ? 'Update Reminder' : 'Save Reminder'),
           ),
+          if (isEditing) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    key: const Key('edit_archive_button'),
+                    onPressed: _saving
+                        ? null
+                        : () => Navigator.of(
+                            context,
+                          ).pop(QuickSheetResult.archived),
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: TooDooColors.border),
+                      foregroundColor: TooDooColors.textMuted,
+                    ),
+                    child: const Text('Archive'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton(
+                    key: const Key('edit_delete_button'),
+                    onPressed: _saving
+                        ? null
+                        : () => Navigator.of(
+                            context,
+                          ).pop(QuickSheetResult.deleted),
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: TooDooColors.urgencyCoral),
+                      foregroundColor: TooDooColors.urgencyCoral,
+                    ),
+                    child: const Text('Delete'),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );

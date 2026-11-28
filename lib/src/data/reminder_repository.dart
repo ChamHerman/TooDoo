@@ -11,14 +11,20 @@ class SqliteReminderRepository {
 
   final Database _db;
 
-  /// Inserts or replaces [reminder] and its optional [ScheduleRule] in SQLite.
+  /// Inserts or updates [reminder] and its optional [ScheduleRule] in SQLite
+  /// without triggering `ON DELETE CASCADE` on child `occurrences` rows.
   Future<void> save(Reminder reminder) async {
     await _db.transaction((txn) async {
-      await txn.insert(
+      final map = reminder.toSqlMap();
+      final updatedCount = await txn.update(
         'reminders',
-        reminder.toSqlMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
+        map,
+        where: 'id = ?',
+        whereArgs: [reminder.id],
       );
+      if (updatedCount == 0) {
+        await txn.insert('reminders', map);
+      }
       if (reminder.scheduleRule != null) {
         await txn.insert(
           'schedule_rules',
@@ -114,6 +120,57 @@ class SqliteReminderRepository {
       orderBy: 'fired_at ASC',
     );
     return rows.map(Occurrence.fromSqlMap).toList();
+  }
+
+  /// Lists all resolved [Occurrence] records newest-first for History display.
+  Future<List<Occurrence>> listResolvedOccurrences() async {
+    final rows = await _db.query(
+      'occurrences',
+      where: 'resolved_at IS NOT NULL',
+      orderBy: 'resolved_at DESC',
+    );
+    return rows.map(Occurrence.fromSqlMap).toList();
+  }
+
+  /// Fetches titles for all reminders matching [ids].
+  Future<Map<String, String>> findTitlesByIds(Iterable<String> ids) async {
+    final idList = ids.toSet().toList();
+    if (idList.isEmpty) {
+      return const {};
+    }
+    final placeholders = List.filled(idList.length, '?').join(', ');
+    final rows = await _db.query(
+      'reminders',
+      columns: ['id', 'title'],
+      where: 'id IN ($placeholders)',
+      whereArgs: idList,
+    );
+    return {
+      for (final row in rows) row['id']! as String: row['title']! as String,
+    };
+  }
+
+  /// Permanently removes a [Reminder] and its related rows from SQLite.
+  Future<void> deletePermanently(String id) async {
+    await _db.transaction((txn) async {
+      await txn.delete('occurrences', where: 'reminder_id = ?', whereArgs: [id]);
+      await txn.delete('schedule_rules', where: 'reminder_id = ?', whereArgs: [id]);
+      await txn.delete('reminders', where: 'id = ?', whereArgs: [id]);
+    });
+  }
+
+  /// Permanently purges `Deleted` reminders whose `deleted_at` is at or before [cutoff].
+  Future<int> purgeDeletedAtOrBefore(DateTime cutoff) async {
+    final rows = await _db.query(
+      'reminders',
+      columns: ['id'],
+      where: 'state = ? AND deleted_at IS NOT NULL AND deleted_at <= ?',
+      whereArgs: [ReminderState.deleted.storageKey, cutoff.millisecondsSinceEpoch],
+    );
+    for (final row in rows) {
+      await deletePermanently(row['id']! as String);
+    }
+    return rows.length;
   }
 
   /// Loads global [QuietHoursConfig], falling back to defaults when unset.
