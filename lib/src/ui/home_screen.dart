@@ -182,7 +182,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         builder: (context, _) {
           final due = coordinator.dueReminders;
           final scheduled = coordinator.scheduledReminders;
-          final recurring = coordinator.recurringReminders
+          final recurring = coordinator.recurringSchedules
               .where((r) => r.state != ReminderState.due)
               .toList(growable: false);
           if (due.isEmpty && scheduled.isEmpty && recurring.isEmpty) {
@@ -381,14 +381,19 @@ class _ReminderCard extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  formatDateTimeStamp(reminder.nextTriggerAt),
+                  formatDateTimeStamp(
+                    isDue ? reminder.scheduledAt : reminder.nextTriggerAt,
+                  ),
                   style: TooDooTheme.monoNumeric.copyWith(
                     fontSize: 12,
                     color: TooDooColors.textMuted,
                   ),
                 ),
                 Text(
-                  formatRelativeCountdown(now, reminder.nextTriggerAt),
+                  formatRelativeCountdown(
+                    now,
+                    isDue ? reminder.scheduledAt : reminder.nextTriggerAt,
+                  ),
                   style: TooDooTheme.monoNumeric.copyWith(
                     fontSize: 12,
                     color: isDue ? TooDooColors.urgencyCoral : accent,

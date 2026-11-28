@@ -30,9 +30,6 @@ class ReminderCoordinator extends ChangeNotifier {
   /// Current local timestamp from [Clock].
   DateTime get currentTime => _clock.now();
 
-  /// Converts an instant [value] into wall-clock components in the current zone.
-  DateTime toWallClock(DateTime value) => _clock.toWallClock(value);
-
   /// Reminders currently awaiting resolution (`Due`).
   List<Reminder> get dueReminders => _timelineReminders
       .where((r) => r.state == ReminderState.due)
@@ -49,7 +46,7 @@ class ReminderCoordinator extends ChangeNotifier {
       .toList(growable: false);
 
   /// Active recurring schedules (`Scheduled`, `Due`, or `Snoozed`).
-  List<Reminder> get recurringReminders => _timelineReminders
+  List<Reminder> get recurringSchedules => _timelineReminders
       .where((r) => r.kind == ReminderKind.recurring)
       .toList(growable: false);
 
@@ -112,7 +109,7 @@ class ReminderCoordinator extends ChangeNotifier {
   }
 
   /// Creates and schedules a [Recurring Schedule] [Reminder].
-  Future<Reminder> createRecurringReminder(RecurringReminderInput input) async {
+  Future<Reminder> createRecurringSchedule(RecurringScheduleInput input) async {
     final trimmedTitle = _validateTitle(input.title);
     ScheduleCalculator.validateRule(input.rule);
     final now = _clock.now();
@@ -135,7 +132,6 @@ class ReminderCoordinator extends ChangeNotifier {
       scheduledAt: aligned,
       timezoneAnchor: input.timezoneAnchor,
       utcOffsetMinutes: _clock.utcOffset.inMinutes,
-      hasNextOccurrence: true,
       scheduleRule: input.rule,
       createdAt: now,
       updatedAt: now,
@@ -168,6 +164,7 @@ class ReminderCoordinator extends ChangeNotifier {
       alertMode: input.alertMode,
       sticky: input.sticky,
       scheduledAt: input.triggerAt,
+      clearNextOccurrenceAt: true,
       state: nextState,
       clearSnoozedUntil: true,
       timezoneAnchor: input.timezoneAnchor,
@@ -179,10 +176,43 @@ class ReminderCoordinator extends ChangeNotifier {
     return _saveUpdatedReminder(updated);
   }
 
-  /// Updates an existing [Reminder] as a [Recurring Schedule].
-  Future<Reminder> updateRecurringReminder({
+  /// Updates an existing [Countdown] [Reminder] and re-syncs its OS trigger.
+  Future<Reminder> updateCountdownReminder({
     required String id,
-    required RecurringReminderInput input,
+    required CountdownReminderInput input,
+  }) async {
+    final existing = await _requireReminder(id);
+    final trimmedTitle = _validateTitle(input.title);
+    if (input.offset <= Duration.zero) {
+      throw ArgumentError('Countdown offset must be positive');
+    }
+    final normalizedNotes = _normalizeOptionalText(input.notes);
+    final now = _clock.now();
+
+    final updated = existing.copyWith(
+      title: trimmedTitle,
+      notes: normalizedNotes,
+      clearNotes: normalizedNotes == null,
+      kind: ReminderKind.countdown,
+      state: ReminderState.scheduled,
+      alertMode: input.alertMode,
+      sticky: input.sticky,
+      scheduledAt: now.add(input.offset),
+      clearNextOccurrenceAt: true,
+      clearSnoozedUntil: true,
+      timezoneAnchor: TimezoneAnchor.utcInstant,
+      utcOffsetMinutes: _clock.utcOffset.inMinutes,
+      clearScheduleRule: true,
+      updatedAt: now,
+    );
+
+    return _saveUpdatedReminder(updated);
+  }
+
+  /// Updates an existing [Reminder] as a [Recurring Schedule].
+  Future<Reminder> updateRecurringSchedule({
+    required String id,
+    required RecurringScheduleInput input,
   }) async {
     final existing = await _requireReminder(id);
     final trimmedTitle = _validateTitle(input.title);
@@ -207,14 +237,14 @@ class ReminderCoordinator extends ChangeNotifier {
       alertMode: input.alertMode,
       sticky: input.sticky,
       scheduledAt: aligned,
+      clearNextOccurrenceAt: true,
       state: aligned.isAfter(now) ? ReminderState.scheduled : ReminderState.due,
       clearSnoozedUntil: true,
       timezoneAnchor: input.timezoneAnchor,
       utcOffsetMinutes: _clock.utcOffset.inMinutes,
       scheduleRule: input.rule.copyWith(
-        completedOccurrences: existing.scheduleRule?.completedOccurrences ?? 0,
+        issuedOccurrences: existing.scheduleRule?.issuedOccurrences ?? 0,
       ),
-      hasNextOccurrence: true,
       updatedAt: now,
     );
 
@@ -233,21 +263,40 @@ class ReminderCoordinator extends ChangeNotifier {
 
     for (final reminder in candidates) {
       if (reminder.state == ReminderState.due) {
-        if (await _coalesceDueRecurringIfElapsed(reminder, now)) {
+        if (await _coalesceDueOrSnoozedRecurring(reminder, now)) {
           changed = true;
         }
         continue;
       }
 
-      if (reminder.nextTriggerAt.isAfter(now)) {
+      if (reminder.state == ReminderState.snoozed) {
+        final snoozeElapsed =
+            reminder.snoozedUntil != null &&
+            !reminder.snoozedUntil!.isAfter(now);
+        final coalesced = await _coalesceDueOrSnoozedRecurring(
+          reminder,
+          now,
+          suppressNotification: !snoozeElapsed,
+        );
+        if (snoozeElapsed) {
+          final current = coalesced ? (await _repository.findById(reminder.id))! : reminder;
+          await _fireToDue(current, now);
+          changed = true;
+        } else if (coalesced) {
+          changed = true;
+        }
+        continue;
+      }
+
+      if (reminder.scheduledAt.isAfter(now)) {
         continue;
       }
 
       if (reminder.kind == ReminderKind.recurring &&
           reminder.scheduleRule != null) {
-        await _fireRecurringReminder(reminder, now);
+        await _fireInitialRecurringOccurrence(reminder, now);
       } else {
-        await _fireNonRecurringReminder(reminder, now);
+        await _fireToDue(reminder, now);
       }
       changed = true;
     }
@@ -293,6 +342,7 @@ class ReminderCoordinator extends ChangeNotifier {
     final completed = existing.copyWith(
       state: ReminderState.completed,
       clearSnoozedUntil: true,
+      clearNextOccurrenceAt: true,
       missedCount: 0,
       updatedAt: now,
     );
@@ -322,10 +372,19 @@ class ReminderCoordinator extends ChangeNotifier {
       final delta = Duration(
         minutes: newOffsetMinutes - reminder.utcOffsetMinutes,
       );
+      final updatedRule =
+          reminder.timezoneAnchor == TimezoneAnchor.wallClock &&
+              reminder.scheduleRule?.endAt != null
+          ? reminder.scheduleRule!.copyWith(
+              endAt: reminder.scheduleRule!.endAt!.subtract(delta),
+            )
+          : reminder.scheduleRule;
+      // Preserve relative snoozedUntil duration; adjust only scheduled wall-clock targets.
       final updated = reminder.timezoneAnchor == TimezoneAnchor.wallClock
           ? reminder.copyWith(
               scheduledAt: reminder.scheduledAt.subtract(delta),
-              snoozedUntil: reminder.snoozedUntil?.subtract(delta),
+              nextOccurrenceAt: reminder.nextOccurrenceAt?.subtract(delta),
+              scheduleRule: updatedRule,
               utcOffsetMinutes: newOffsetMinutes,
               updatedAt: _clock.now(),
             )
@@ -337,9 +396,7 @@ class ReminderCoordinator extends ChangeNotifier {
       await _repository.save(updated);
       if (reminder.timezoneAnchor == TimezoneAnchor.wallClock &&
           (updated.state == ReminderState.scheduled ||
-              updated.state == ReminderState.snoozed ||
-              (updated.kind == ReminderKind.recurring &&
-                  updated.hasNextOccurrence))) {
+              updated.nextOccurrenceAt != null)) {
         await _schedulePlatformTrigger(updated);
       }
       changed = true;
@@ -373,10 +430,7 @@ class ReminderCoordinator extends ChangeNotifier {
     return updated;
   }
 
-  Future<void> _fireNonRecurringReminder(
-    Reminder reminder,
-    DateTime now,
-  ) async {
+  Future<void> _fireToDue(Reminder reminder, DateTime now) async {
     final fired = reminder.copyWith(
       state: ReminderState.due,
       clearSnoozedUntil: true,
@@ -387,137 +441,147 @@ class ReminderCoordinator extends ChangeNotifier {
     await _presentDueAlert(fired);
   }
 
-  Future<void> _fireRecurringReminder(
+  Future<void> _fireInitialRecurringOccurrence(
     Reminder reminder,
     DateTime now,
   ) async {
     final rule = reminder.scheduleRule!;
-    if (reminder.state == ReminderState.snoozed) {
-      final refired = reminder.copyWith(
-        state: ReminderState.due,
-        clearSnoozedUntil: true,
-        missedCount: reminder.missedCount > 0 ? reminder.missedCount : 1,
-        updatedAt: now,
-      );
-      await _repository.save(refired);
-      await _presentDueAlert(refired);
-      return;
-    }
-
-    final firstFiredAt = reminder.scheduledAt;
-    var missed = 1;
-    DateTime? nextCandidate;
-    var hasNext = false;
-
-    if (rule.anchorMode == AnchorMode.fixedClock) {
-      var cursor = firstFiredAt;
-      var issued = rule.completedOccurrences + missed;
-      while (true) {
-        final next = ScheduleCalculator.computeNextTrigger(
-          anchorTime: cursor,
-          rule: rule,
-          totalIssuedCount: issued,
-        );
-        if (next == null) {
-          nextCandidate = null;
-          hasNext = false;
-          break;
-        }
-        if (!next.isAfter(now)) {
-          missed += 1;
-          issued += 1;
-          cursor = next;
-          continue;
-        }
-        nextCandidate = next;
-        hasNext = true;
-        break;
-      }
-    }
+    final firedSlot = reminder.scheduledAt;
+    final progression = _advanceCoalescedSlots(
+      startSlot: firedSlot,
+      rule: rule,
+      initialMissed: 1,
+      initialIssued: rule.issuedOccurrences + 1,
+      now: now,
+    );
 
     await _repository.saveOccurrence(
       Occurrence(
         id: generateUuidV4(),
         reminderId: reminder.id,
-        scheduledFor: firstFiredAt,
+        scheduledFor: firedSlot,
         firedAt: now,
-        missedCount: missed,
+        missedCount: progression.missedCount,
       ),
     );
 
+    final updatedRule = rule.copyWith(
+      issuedOccurrences: progression.issuedCount,
+    );
     final fired = reminder.copyWith(
       state: ReminderState.due,
       clearSnoozedUntil: true,
-      missedCount: missed,
-      scheduledAt: nextCandidate ?? firstFiredAt,
-      hasNextOccurrence: hasNext,
+      missedCount: progression.missedCount,
+      scheduledAt: firedSlot,
+      nextOccurrenceAt: progression.nextFutureSlot,
+      clearNextOccurrenceAt: progression.nextFutureSlot == null,
+      scheduleRule: updatedRule,
       updatedAt: now,
     );
     await _repository.save(fired);
     await _presentDueAlert(fired);
-    if (hasNext && nextCandidate != null) {
+    if (progression.nextFutureSlot != null) {
       await _schedulePlatformTrigger(fired);
     }
   }
 
-  Future<bool> _coalesceDueRecurringIfElapsed(
+  Future<bool> _coalesceDueOrSnoozedRecurring(
     Reminder reminder,
-    DateTime now,
-  ) async {
+    DateTime now, {
+    bool suppressNotification = false,
+  }) async {
     final rule = reminder.scheduleRule;
+    final nextSlot = reminder.nextOccurrenceAt;
     if (reminder.kind != ReminderKind.recurring ||
         rule == null ||
         rule.anchorMode != AnchorMode.fixedClock ||
-        !reminder.hasNextOccurrence ||
-        reminder.scheduledAt.isAfter(now)) {
+        nextSlot == null ||
+        nextSlot.isAfter(now)) {
       return false;
     }
 
-    var cursor = reminder.scheduledAt;
-    var missed = reminder.missedCount + 1;
-    var issued = rule.completedOccurrences + missed;
-    DateTime? nextCandidate;
-    var hasNext = false;
+    final progression = _advanceCoalescedSlots(
+      startSlot: nextSlot,
+      rule: rule,
+      initialMissed: reminder.missedCount + 1,
+      initialIssued: rule.issuedOccurrences + 1,
+      now: now,
+    );
+
+    final open = await _repository.findOpenOccurrence(reminder.id);
+    if (open != null) {
+      await _repository.saveOccurrence(
+        open.copyWith(missedCount: progression.missedCount),
+      );
+    }
+
+    final updatedRule = rule.copyWith(
+      issuedOccurrences: progression.issuedCount,
+    );
+    final coalesced = reminder.copyWith(
+      missedCount: progression.missedCount,
+      nextOccurrenceAt: progression.nextFutureSlot,
+      clearNextOccurrenceAt: progression.nextFutureSlot == null,
+      scheduleRule: updatedRule,
+      updatedAt: now,
+    );
+    await _repository.save(coalesced);
+    if (!suppressNotification) {
+      await _presentDueAlert(coalesced);
+    }
+    if (progression.nextFutureSlot != null &&
+        coalesced.state == ReminderState.due) {
+      await _schedulePlatformTrigger(coalesced);
+    }
+    return true;
+  }
+
+  ({int missedCount, int issuedCount, DateTime? nextFutureSlot})
+  _advanceCoalescedSlots({
+    required DateTime startSlot,
+    required ScheduleRule rule,
+    required int initialMissed,
+    required int initialIssued,
+    required DateTime now,
+  }) {
+    if (rule.anchorMode != AnchorMode.fixedClock) {
+      return (
+        missedCount: initialMissed,
+        issuedCount: initialIssued,
+        nextFutureSlot: null,
+      );
+    }
+
+    var cursor = startSlot;
+    var missed = initialMissed;
+    var issued = initialIssued;
+    DateTime? nextFuture;
 
     while (true) {
-      final next = ScheduleCalculator.computeNextTrigger(
+      final candidate = ScheduleCalculator.computeNextTrigger(
         anchorTime: cursor,
         rule: rule,
         totalIssuedCount: issued,
       );
-      if (next == null) {
-        nextCandidate = null;
-        hasNext = false;
+      if (candidate == null) {
+        nextFuture = null;
         break;
       }
-      if (!next.isAfter(now)) {
+      if (!candidate.isAfter(now)) {
         missed += 1;
         issued += 1;
-        cursor = next;
+        cursor = candidate;
         continue;
       }
-      nextCandidate = next;
-      hasNext = true;
+      nextFuture = candidate;
       break;
     }
 
-    final open = await _repository.findOpenOccurrence(reminder.id);
-    if (open != null) {
-      await _repository.saveOccurrence(open.copyWith(missedCount: missed));
-    }
-
-    final coalesced = reminder.copyWith(
+    return (
       missedCount: missed,
-      scheduledAt: nextCandidate ?? cursor,
-      hasNextOccurrence: hasNext,
-      updatedAt: now,
+      issuedCount: issued,
+      nextFutureSlot: nextFuture,
     );
-    await _repository.save(coalesced);
-    await _presentDueAlert(coalesced);
-    if (hasNext && nextCandidate != null) {
-      await _schedulePlatformTrigger(coalesced);
-    }
-    return true;
   }
 
   Future<Reminder> _completeRecurringOccurrence(
@@ -526,6 +590,8 @@ class ReminderCoordinator extends ChangeNotifier {
   ) async {
     final rule = existing.scheduleRule!;
     final open = await _repository.findOpenOccurrence(existing.id);
+    var updatedRule = rule;
+
     if (open != null) {
       await _repository.saveOccurrence(
         open.copyWith(
@@ -534,6 +600,9 @@ class ReminderCoordinator extends ChangeNotifier {
         ),
       );
     } else {
+      updatedRule = rule.copyWith(
+        issuedOccurrences: rule.issuedOccurrences + 1,
+      );
       await _repository.saveOccurrence(
         Occurrence(
           id: generateUuidV4(),
@@ -547,52 +616,46 @@ class ReminderCoordinator extends ChangeNotifier {
       );
     }
 
-    final newCompletedCount = rule.completedOccurrences + 1;
-    final updatedRule = rule.copyWith(completedOccurrences: newCompletedCount);
-
     DateTime? nextTrigger;
-    if (rule.anchorMode == AnchorMode.afterCompletion) {
+    if (updatedRule.anchorMode == AnchorMode.afterCompletion) {
       nextTrigger = ScheduleCalculator.computeNextTrigger(
         anchorTime: now,
         rule: updatedRule,
-        totalIssuedCount: newCompletedCount,
+        totalIssuedCount: updatedRule.issuedOccurrences,
       );
-    } else if (existing.state == ReminderState.scheduled ||
-        existing.state == ReminderState.snoozed) {
+    } else if (existing.state == ReminderState.scheduled) {
       nextTrigger = ScheduleCalculator.computeNextTrigger(
         anchorTime: existing.scheduledAt,
         rule: updatedRule,
-        totalIssuedCount: newCompletedCount,
+        totalIssuedCount: updatedRule.issuedOccurrences,
       );
-    } else if (existing.hasNextOccurrence &&
-        (rule.maxOccurrences == null ||
-            newCompletedCount < rule.maxOccurrences!)) {
-      nextTrigger = existing.scheduledAt;
+    } else {
+      nextTrigger = existing.nextOccurrenceAt;
     }
 
     await _clearNotificationsAndAudio(existing.id);
     if (nextTrigger == null) {
-      final finished = existing.copyWith(
+      final completed = existing.copyWith(
         state: ReminderState.completed,
         clearSnoozedUntil: true,
+        clearNextOccurrenceAt: true,
         missedCount: 0,
-        hasNextOccurrence: false,
         scheduleRule: updatedRule,
         updatedAt: now,
       );
-      await _repository.save(finished);
+      await _repository.save(completed);
       await _platformBridge.cancelTrigger(existing.id);
       await _reloadTimeline();
       notifyListeners();
-      return finished;
+      return completed;
     }
 
     final rescheduled = existing.copyWith(
       state: ReminderState.scheduled,
       clearSnoozedUntil: true,
+      clearNextOccurrenceAt: true,
       missedCount: 0,
       scheduledAt: nextTrigger,
-      hasNextOccurrence: true,
       scheduleRule: updatedRule,
       updatedAt: now,
     );

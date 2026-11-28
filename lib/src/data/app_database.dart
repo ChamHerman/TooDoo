@@ -44,11 +44,11 @@ class AppDatabase {
         alert_mode TEXT NOT NULL,
         sticky INTEGER NOT NULL,
         scheduled_at INTEGER NOT NULL,
+        next_occurrence_at INTEGER,
         snoozed_until INTEGER,
         timezone_anchor TEXT NOT NULL DEFAULT 'wall_clock',
         utc_offset_minutes INTEGER NOT NULL DEFAULT 0,
         missed_count INTEGER NOT NULL DEFAULT 0,
-        has_next_occurrence INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )
@@ -66,6 +66,9 @@ class AppDatabase {
   ) async {
     if (oldVersion < 2) {
       await db.execute(
+        'ALTER TABLE reminders ADD COLUMN next_occurrence_at INTEGER',
+      );
+      await db.execute(
         "ALTER TABLE reminders ADD COLUMN timezone_anchor TEXT NOT NULL DEFAULT 'wall_clock'",
       );
       await db.execute(
@@ -73,9 +76,6 @@ class AppDatabase {
       );
       await db.execute(
         'ALTER TABLE reminders ADD COLUMN missed_count INTEGER NOT NULL DEFAULT 0',
-      );
-      await db.execute(
-        'ALTER TABLE reminders ADD COLUMN has_next_occurrence INTEGER NOT NULL DEFAULT 1',
       );
       await _createV2Tables(db);
     }
@@ -93,7 +93,7 @@ class AppDatabase {
         weekdays_mask INTEGER,
         end_at INTEGER,
         max_occurrences INTEGER,
-        completed_occurrences INTEGER NOT NULL DEFAULT 0,
+        issued_occurrences INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (reminder_id) REFERENCES reminders(id) ON DELETE CASCADE
       )
     ''');

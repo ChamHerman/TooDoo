@@ -2,63 +2,105 @@ import 'package:flutter/material.dart';
 
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
+import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
-/// Mutable form controls for configuring a [ScheduleRule] inside QuickCreateSheet.
+/// Encapsulated mutable state for configuring a [ScheduleRule] in forms.
+class RecurringFormDraft {
+  RecurringFormDraft({
+    required this.intervalText,
+    this.intervalUnit = IntervalUnit.minutes,
+    this.anchorMode = AnchorMode.fixedClock,
+    this.weekdaysMask = WeekdayMask.all,
+    this.activeHoursEnabled = false,
+    this.activeStartMinutes = 8 * 60,
+    this.activeEndMinutes = 22 * 60,
+    this.timezoneAnchor = TimezoneAnchor.wallClock,
+    this.maxOccurrencesText = '',
+    this.endAt,
+  });
+
+  factory RecurringFormDraft.fromExisting(Reminder? existing) {
+    final rule = existing?.scheduleRule;
+    return RecurringFormDraft(
+      intervalText: (rule?.intervalValue ?? 30).toString(),
+      intervalUnit: rule?.intervalUnit ?? IntervalUnit.minutes,
+      anchorMode: rule?.anchorMode ?? AnchorMode.fixedClock,
+      weekdaysMask: rule?.weekdaysMask ?? WeekdayMask.all,
+      activeHoursEnabled: rule?.hasActiveHours ?? false,
+      activeStartMinutes: rule?.activeHoursStartMinutes ?? (8 * 60),
+      activeEndMinutes: rule?.activeHoursEndMinutes ?? (22 * 60),
+      timezoneAnchor: existing?.timezoneAnchor ?? TimezoneAnchor.wallClock,
+      maxOccurrencesText: rule?.maxOccurrences?.toString() ?? '',
+      endAt: rule?.endAt,
+    );
+  }
+
+  String intervalText;
+  IntervalUnit intervalUnit;
+  AnchorMode anchorMode;
+  int weekdaysMask;
+  bool activeHoursEnabled;
+  int activeStartMinutes;
+  int activeEndMinutes;
+  TimezoneAnchor timezoneAnchor;
+  String maxOccurrencesText;
+  DateTime? endAt;
+
+  /// Parses and validates a [ScheduleRule], throwing [ArgumentError] on invalid input.
+  ScheduleRule buildValidatedRule() {
+    final intervalValue = int.tryParse(intervalText.trim());
+    if (intervalValue == null || intervalValue < 1) {
+      throw ArgumentError('Interval must be at least 1');
+    }
+    final maxRaw = maxOccurrencesText.trim();
+    final maxOccurrences = maxRaw.isEmpty ? null : int.tryParse(maxRaw);
+    if (maxRaw.isNotEmpty && (maxOccurrences == null || maxOccurrences < 1)) {
+      throw ArgumentError('Max count must be at least 1');
+    }
+    final rule = ScheduleRule(
+      intervalValue: intervalValue,
+      intervalUnit: intervalUnit,
+      anchorMode: anchorMode,
+      activeHoursStartMinutes: activeHoursEnabled ? activeStartMinutes : null,
+      activeHoursEndMinutes: activeHoursEnabled ? activeEndMinutes : null,
+      weekdaysMask: weekdaysMask,
+      endAt: endAt,
+      maxOccurrences: maxOccurrences,
+    );
+    ScheduleCalculator.validateRule(rule);
+    return rule;
+  }
+}
+
+/// Form controls for configuring a [ScheduleRule] inside QuickCreateSheet.
 class RecurringRuleFields extends StatelessWidget {
   const RecurringRuleFields({
     super.key,
+    required this.draft,
     required this.intervalController,
-    required this.intervalUnit,
-    required this.anchorMode,
-    required this.weekdaysMask,
-    required this.activeHoursEnabled,
-    required this.activeStartMinutes,
-    required this.activeEndMinutes,
-    required this.timezoneAnchor,
     required this.maxOccurrencesController,
-    required this.endAt,
-    required this.onUnitChanged,
-    required this.onAnchorChanged,
-    required this.onWeekdaysChanged,
-    required this.onActiveHoursToggled,
+    required this.onChanged,
     required this.onPickActiveStart,
     required this.onPickActiveEnd,
-    required this.onTimezoneAnchorChanged,
     required this.onPickEndAt,
-    required this.onClearEndAt,
-    required this.onIntervalChanged,
   });
 
+  final RecurringFormDraft draft;
   final TextEditingController intervalController;
-  final IntervalUnit intervalUnit;
-  final AnchorMode anchorMode;
-  final int weekdaysMask;
-  final bool activeHoursEnabled;
-  final int activeStartMinutes;
-  final int activeEndMinutes;
-  final TimezoneAnchor timezoneAnchor;
   final TextEditingController maxOccurrencesController;
-  final DateTime? endAt;
-
-  final ValueChanged<IntervalUnit> onUnitChanged;
-  final ValueChanged<AnchorMode> onAnchorChanged;
-  final ValueChanged<int> onWeekdaysChanged;
-  final ValueChanged<bool> onActiveHoursToggled;
+  final VoidCallback onChanged;
   final VoidCallback onPickActiveStart;
   final VoidCallback onPickActiveEnd;
-  final ValueChanged<TimezoneAnchor> onTimezoneAnchorChanged;
   final VoidCallback onPickEndAt;
-  final VoidCallback onClearEndAt;
-  final VoidCallback onIntervalChanged;
 
   @override
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
     final parsedInterval = int.tryParse(intervalController.text.trim()) ?? 0;
     final showShortWarning =
-        intervalUnit == IntervalUnit.minutes &&
+        draft.intervalUnit == IntervalUnit.minutes &&
         parsedInterval > 0 &&
         parsedInterval < 5;
 
@@ -73,7 +115,10 @@ class RecurringRuleFields extends StatelessWidget {
                 key: const Key('recurring_interval_value_field'),
                 controller: intervalController,
                 keyboardType: TextInputType.number,
-                onChanged: (_) => onIntervalChanged(),
+                onChanged: (value) {
+                  draft.intervalText = value;
+                  onChanged();
+                },
                 decoration: const InputDecoration(labelText: 'Every'),
               ),
             ),
@@ -84,11 +129,19 @@ class RecurringRuleFields extends StatelessWidget {
                 runSpacing: 6,
                 children: [
                   for (final unit in IntervalUnit.values)
-                    _UnitChip(
-                      label: unit.name.substring(0, unit == IntervalUnit.months ? 2 : 1).toUpperCase(),
-                      selected: intervalUnit == unit,
-                      accent: accent,
-                      onTap: () => onUnitChanged(unit),
+                    RetroTogglePill(
+                      key: Key('interval_unit_${unit.storageKey}'),
+                      label: unit.shortCode,
+                      selected: draft.intervalUnit == unit,
+                      activeColor: accent,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      onTap: () {
+                        draft.intervalUnit = unit;
+                        onChanged();
+                      },
                     ),
                 ],
               ),
@@ -115,20 +168,28 @@ class RecurringRuleFields extends StatelessWidget {
         Row(
           children: [
             Expanded(
-              child: _OptionPill(
+              child: RetroTogglePill(
                 label: 'Fixed Clock',
-                selected: anchorMode == AnchorMode.fixedClock,
-                accent: accent,
-                onTap: () => onAnchorChanged(AnchorMode.fixedClock),
+                selected: draft.anchorMode == AnchorMode.fixedClock,
+                activeColor: accent,
+                fontSize: 11,
+                onTap: () {
+                  draft.anchorMode = AnchorMode.fixedClock;
+                  onChanged();
+                },
               ),
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: _OptionPill(
+              child: RetroTogglePill(
                 label: 'After Completion',
-                selected: anchorMode == AnchorMode.afterCompletion,
-                accent: accent,
-                onTap: () => onAnchorChanged(AnchorMode.afterCompletion),
+                selected: draft.anchorMode == AnchorMode.afterCompletion,
+                activeColor: accent,
+                fontSize: 11,
+                onTap: () {
+                  draft.anchorMode = AnchorMode.afterCompletion;
+                  onChanged();
+                },
               ),
             ),
           ],
@@ -138,11 +199,17 @@ class RecurringRuleFields extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             for (var i = 0; i < 7; i++)
-              _WeekdayChip(
+              RetroTogglePill(
                 label: const ['M', 'T', 'W', 'T', 'F', 'S', 'S'][i],
-                selected: (weekdaysMask & (1 << i)) != 0,
-                accent: accent,
-                onTap: () => onWeekdaysChanged(weekdaysMask ^ (1 << i)),
+                selected: (draft.weekdaysMask & (1 << i)) != 0,
+                activeColor: accent,
+                fixedWidth: 34,
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                fontSize: 11,
+                onTap: () {
+                  draft.weekdaysMask ^= (1 << i);
+                  onChanged();
+                },
               ),
           ],
         ),
@@ -164,19 +231,24 @@ class RecurringRuleFields extends StatelessWidget {
                     style: TextStyle(color: TooDooColors.textPrimary),
                   ),
                   Switch(
-                    value: activeHoursEnabled,
+                    value: draft.activeHoursEnabled,
                     activeThumbColor: accent,
-                    onChanged: onActiveHoursToggled,
+                    onChanged: (value) {
+                      draft.activeHoursEnabled = value;
+                      onChanged();
+                    },
                   ),
                 ],
               ),
-              if (activeHoursEnabled)
+              if (draft.activeHoursEnabled)
                 Row(
                   children: [
                     Expanded(
                       child: OutlinedButton(
                         onPressed: onPickActiveStart,
-                        child: Text(_formatMinutes(activeStartMinutes)),
+                        child: Text(
+                          formatMinutesOfDay(draft.activeStartMinutes),
+                        ),
                       ),
                     ),
                     const Padding(
@@ -186,7 +258,7 @@ class RecurringRuleFields extends StatelessWidget {
                     Expanded(
                       child: OutlinedButton(
                         onPressed: onPickActiveEnd,
-                        child: Text(_formatMinutes(activeEndMinutes)),
+                        child: Text(formatMinutesOfDay(draft.activeEndMinutes)),
                       ),
                     ),
                   ],
@@ -201,6 +273,7 @@ class RecurringRuleFields extends StatelessWidget {
               child: TextField(
                 controller: maxOccurrencesController,
                 keyboardType: TextInputType.number,
+                onChanged: (value) => draft.maxOccurrencesText = value,
                 decoration: const InputDecoration(
                   labelText: 'Max count (optional)',
                 ),
@@ -209,13 +282,20 @@ class RecurringRuleFields extends StatelessWidget {
             const SizedBox(width: 8),
             Expanded(
               child: OutlinedButton(
-                onPressed: endAt == null ? onPickEndAt : onClearEndAt,
+                onPressed: draft.endAt == null
+                    ? onPickEndAt
+                    : () {
+                        draft.endAt = null;
+                        onChanged();
+                      },
                 style: OutlinedButton.styleFrom(
                   side: const BorderSide(color: TooDooColors.border),
                   foregroundColor: TooDooColors.textPrimary,
                 ),
                 child: Text(
-                  endAt == null ? 'End Date' : formatDateTimeStamp(endAt!),
+                  draft.endAt == null
+                      ? 'End Date'
+                      : formatDateTimeStamp(draft.endAt!),
                 ),
               ),
             ),
@@ -225,151 +305,33 @@ class RecurringRuleFields extends StatelessWidget {
         Row(
           children: [
             Expanded(
-              child: _OptionPill(
+              child: RetroTogglePill(
                 label: 'Wall Clock',
-                selected: timezoneAnchor == TimezoneAnchor.wallClock,
-                accent: accent,
-                onTap: () => onTimezoneAnchorChanged(TimezoneAnchor.wallClock),
+                selected: draft.timezoneAnchor == TimezoneAnchor.wallClock,
+                activeColor: accent,
+                fontSize: 11,
+                onTap: () {
+                  draft.timezoneAnchor = TimezoneAnchor.wallClock;
+                  onChanged();
+                },
               ),
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: _OptionPill(
+              child: RetroTogglePill(
                 label: 'UTC Instant',
-                selected: timezoneAnchor == TimezoneAnchor.utcInstant,
-                accent: accent,
-                onTap: () => onTimezoneAnchorChanged(TimezoneAnchor.utcInstant),
+                selected: draft.timezoneAnchor == TimezoneAnchor.utcInstant,
+                activeColor: accent,
+                fontSize: 11,
+                onTap: () {
+                  draft.timezoneAnchor = TimezoneAnchor.utcInstant;
+                  onChanged();
+                },
               ),
             ),
           ],
         ),
       ],
-    );
-  }
-
-  String _formatMinutes(int totalMinutes) {
-    final h = (totalMinutes ~/ 60).toString().padLeft(2, '0');
-    final m = (totalMinutes % 60).toString().padLeft(2, '0');
-    return '$h:$m';
-  }
-}
-
-class _UnitChip extends StatelessWidget {
-  const _UnitChip({
-    required this.label,
-    required this.selected,
-    required this.accent,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final Color accent;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: selected
-              ? accent.withValues(alpha: 0.16)
-              : TooDooColors.surfaceElevated,
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: selected ? accent : TooDooColors.border),
-        ),
-        child: Text(
-          label,
-          style: TooDooTheme.monoNumeric.copyWith(
-            fontSize: 12,
-            color: selected ? accent : TooDooColors.textMuted,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _WeekdayChip extends StatelessWidget {
-  const _WeekdayChip({
-    required this.label,
-    required this.selected,
-    required this.accent,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final Color accent;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: Container(
-        width: 34,
-        height: 32,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: selected
-              ? accent.withValues(alpha: 0.18)
-              : TooDooColors.surfaceElevated,
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: selected ? accent : TooDooColors.border),
-        ),
-        child: Text(
-          label,
-          style: TooDooTheme.monoNumeric.copyWith(
-            fontSize: 11,
-            color: selected ? accent : TooDooColors.textMuted,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _OptionPill extends StatelessWidget {
-  const _OptionPill({
-    required this.label,
-    required this.selected,
-    required this.accent,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final Color accent;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: selected
-              ? accent.withValues(alpha: 0.16)
-              : TooDooColors.surfaceElevated,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: selected ? accent : TooDooColors.border),
-        ),
-        child: Text(
-          label,
-          style: TooDooTheme.monoNumeric.copyWith(
-            fontSize: 11,
-            color: selected ? accent : TooDooColors.textMuted,
-          ),
-        ),
-      ),
     );
   }
 }

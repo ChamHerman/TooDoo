@@ -1,6 +1,7 @@
 import 'schedule_rule.dart';
 
-T _enumByStorageKey<T>(
+/// Shared helper to resolve an enum from its persisted storage key.
+T enumByStorageKey<T>(
   List<T> values,
   String Function(T) storageKeyOf,
   String raw,
@@ -23,7 +24,7 @@ enum ReminderKind {
   final String storageKey;
 
   static ReminderKind fromStorageKey(String value) =>
-      _enumByStorageKey(values, (v) => v.storageKey, value, 'ReminderKind');
+      enumByStorageKey(values, (v) => v.storageKey, value, 'ReminderKind');
 }
 
 /// Lifecycle state of a [Reminder] matching GLOSSARY.md.
@@ -38,7 +39,7 @@ enum ReminderState {
   final String storageKey;
 
   static ReminderState fromStorageKey(String value) =>
-      _enumByStorageKey(values, (v) => v.storageKey, value, 'ReminderState');
+      enumByStorageKey(values, (v) => v.storageKey, value, 'ReminderState');
 }
 
 /// Delivery intensity when a [Reminder] triggers.
@@ -51,7 +52,7 @@ enum AlertMode {
   final String storageKey;
 
   static AlertMode fromStorageKey(String value) =>
-      _enumByStorageKey(values, (v) => v.storageKey, value, 'AlertMode');
+      enumByStorageKey(values, (v) => v.storageKey, value, 'AlertMode');
 }
 
 /// How trigger timestamps react when the device changes timezone.
@@ -64,7 +65,7 @@ enum TimezoneAnchor {
   final String storageKey;
 
   static TimezoneAnchor fromStorageKey(String value) =>
-      _enumByStorageKey(values, (v) => v.storageKey, value, 'TimezoneAnchor');
+      enumByStorageKey(values, (v) => v.storageKey, value, 'TimezoneAnchor');
 }
 
 /// Input bundle for creating or editing a one-shot exact-datetime [Reminder].
@@ -104,8 +105,8 @@ class CountdownReminderInput {
 }
 
 /// Input bundle for creating or editing a [Recurring Schedule] [Reminder].
-class RecurringReminderInput {
-  const RecurringReminderInput({
+class RecurringScheduleInput {
+  const RecurringScheduleInput({
     required this.title,
     this.notes,
     required this.firstTriggerAt,
@@ -135,11 +136,11 @@ class Reminder {
     required this.alertMode,
     required this.sticky,
     required this.scheduledAt,
+    this.nextOccurrenceAt,
     this.snoozedUntil,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
     this.utcOffsetMinutes = 0,
     this.missedCount = 0,
-    this.hasNextOccurrence = true,
     this.scheduleRule,
     required this.createdAt,
     required this.updatedAt,
@@ -153,11 +154,11 @@ class Reminder {
   final AlertMode alertMode;
   final bool sticky;
   final DateTime scheduledAt;
+  final DateTime? nextOccurrenceAt;
   final DateTime? snoozedUntil;
   final TimezoneAnchor timezoneAnchor;
   final int utcOffsetMinutes;
   final int missedCount;
-  final bool hasNextOccurrence;
   final ScheduleRule? scheduleRule;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -166,6 +167,9 @@ class Reminder {
   DateTime get nextTriggerAt {
     if (state == ReminderState.snoozed && snoozedUntil != null) {
       return snoozedUntil!;
+    }
+    if (state == ReminderState.due && nextOccurrenceAt != null) {
+      return nextOccurrenceAt!;
     }
     return scheduledAt;
   }
@@ -180,12 +184,13 @@ class Reminder {
     AlertMode? alertMode,
     bool? sticky,
     DateTime? scheduledAt,
+    DateTime? nextOccurrenceAt,
+    bool clearNextOccurrenceAt = false,
     DateTime? snoozedUntil,
     bool clearSnoozedUntil = false,
     TimezoneAnchor? timezoneAnchor,
     int? utcOffsetMinutes,
     int? missedCount,
-    bool? hasNextOccurrence,
     ScheduleRule? scheduleRule,
     bool clearScheduleRule = false,
     DateTime? updatedAt,
@@ -199,13 +204,15 @@ class Reminder {
       alertMode: alertMode ?? this.alertMode,
       sticky: sticky ?? this.sticky,
       scheduledAt: scheduledAt ?? this.scheduledAt,
+      nextOccurrenceAt: clearNextOccurrenceAt
+          ? null
+          : (nextOccurrenceAt ?? this.nextOccurrenceAt),
       snoozedUntil: clearSnoozedUntil
           ? null
           : (snoozedUntil ?? this.snoozedUntil),
       timezoneAnchor: timezoneAnchor ?? this.timezoneAnchor,
       utcOffsetMinutes: utcOffsetMinutes ?? this.utcOffsetMinutes,
       missedCount: missedCount ?? this.missedCount,
-      hasNextOccurrence: hasNextOccurrence ?? this.hasNextOccurrence,
       scheduleRule: clearScheduleRule
           ? null
           : (scheduleRule ?? this.scheduleRule),
@@ -225,11 +232,11 @@ class Reminder {
       'alert_mode': alertMode.storageKey,
       'sticky': sticky ? 1 : 0,
       'scheduled_at': scheduledAt.millisecondsSinceEpoch,
+      'next_occurrence_at': nextOccurrenceAt?.millisecondsSinceEpoch,
       'snoozed_until': snoozedUntil?.millisecondsSinceEpoch,
       'timezone_anchor': timezoneAnchor.storageKey,
       'utc_offset_minutes': utcOffsetMinutes,
       'missed_count': missedCount,
-      'has_next_occurrence': hasNextOccurrence ? 1 : 0,
       'created_at': createdAt.millisecondsSinceEpoch,
       'updated_at': updatedAt.millisecondsSinceEpoch,
     };
@@ -240,6 +247,7 @@ class Reminder {
     Map<String, Object?> map, {
     ScheduleRule? scheduleRule,
   }) {
+    final nextOccMillis = map['next_occurrence_at'] as int?;
     final snoozedMillis = map['snoozed_until'] as int?;
     final rawAnchor = map['timezone_anchor'] as String?;
     return Reminder(
@@ -253,6 +261,9 @@ class Reminder {
       scheduledAt: DateTime.fromMillisecondsSinceEpoch(
         map['scheduled_at']! as int,
       ),
+      nextOccurrenceAt: nextOccMillis == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(nextOccMillis),
       snoozedUntil: snoozedMillis == null
           ? null
           : DateTime.fromMillisecondsSinceEpoch(snoozedMillis),
@@ -261,7 +272,6 @@ class Reminder {
           : TimezoneAnchor.fromStorageKey(rawAnchor),
       utcOffsetMinutes: (map['utc_offset_minutes'] as int?) ?? 0,
       missedCount: (map['missed_count'] as int?) ?? 0,
-      hasNextOccurrence: ((map['has_next_occurrence'] as int?) ?? 1) == 1,
       scheduleRule: scheduleRule,
       createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at']! as int),
       updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at']! as int),

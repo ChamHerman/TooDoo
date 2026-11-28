@@ -4,10 +4,11 @@ import '../application/reminder_coordinator.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
 import 'recurring_rule_fields.dart';
+import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
-/// Bottom sheet for creating or editing Datetime, Countdown, or Recurring Reminders.
+/// Bottom sheet for creating or editing Datetime, Countdown, or Recurring items.
 class QuickCreateSheet extends StatefulWidget {
   const QuickCreateSheet({
     super.key,
@@ -25,22 +26,16 @@ class QuickCreateSheet extends StatefulWidget {
 class _QuickCreateSheetState extends State<QuickCreateSheet> {
   late final TextEditingController _titleController;
   late final TextEditingController _notesController;
-  late final TextEditingController _countdownMinutesController;
+  late final TextEditingController _countdownValueController;
   late final TextEditingController _intervalValueController;
   late final TextEditingController _maxOccurrencesController;
+  late final RecurringFormDraft _recurringDraft;
 
   late ReminderKind _kind;
   late DateTime _selectedDateTime;
   late AlertMode _alertMode;
   late bool _sticky;
-  late IntervalUnit _intervalUnit;
-  late AnchorMode _anchorMode;
-  late int _weekdaysMask;
-  late bool _activeHoursEnabled;
-  late int _activeStartMinutes;
-  late int _activeEndMinutes;
-  late TimezoneAnchor _timezoneAnchor;
-  DateTime? _endAt;
+  bool _countdownUsesHours = false;
 
   String? _validationError;
   bool _saving = false;
@@ -49,22 +44,20 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   void initState() {
     super.initState();
     final existing = widget.existing;
-    final rule = existing?.scheduleRule;
+    final now = widget.coordinator.currentTime;
+    _recurringDraft = RecurringFormDraft.fromExisting(existing);
 
     _titleController = TextEditingController(text: existing?.title ?? '');
     _notesController = TextEditingController(text: existing?.notes ?? '');
-    _countdownMinutesController = TextEditingController(text: '15');
     _intervalValueController = TextEditingController(
-      text: (rule?.intervalValue ?? 30).toString(),
+      text: _recurringDraft.intervalText,
     );
     _maxOccurrencesController = TextEditingController(
-      text: rule?.maxOccurrences?.toString() ?? '',
+      text: _recurringDraft.maxOccurrencesText,
     );
 
     _kind = existing?.kind ?? ReminderKind.oneShotDatetime;
-    final defaultTime = widget.coordinator.currentTime.add(
-      const Duration(hours: 1),
-    );
+    final defaultTime = now.add(const Duration(hours: 1));
     _selectedDateTime =
         existing?.nextTriggerAt ??
         DateTime(
@@ -74,23 +67,30 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
           defaultTime.hour,
           defaultTime.minute,
         );
+
+    final remainingMinutes = existing?.kind == ReminderKind.countdown
+        ? existing!.scheduledAt.difference(now).inMinutes.clamp(1, 10080)
+        : 15;
+    _countdownUsesHours =
+        existing?.kind == ReminderKind.countdown &&
+        remainingMinutes >= 60 &&
+        remainingMinutes % 60 == 0;
+    final initialCountdownValue = _countdownUsesHours
+        ? remainingMinutes ~/ 60
+        : remainingMinutes;
+    _countdownValueController = TextEditingController(
+      text: initialCountdownValue.toString(),
+    );
+
     _alertMode = existing?.alertMode ?? AlertMode.normal;
     _sticky = existing?.sticky ?? false;
-    _intervalUnit = rule?.intervalUnit ?? IntervalUnit.minutes;
-    _anchorMode = rule?.anchorMode ?? AnchorMode.fixedClock;
-    _weekdaysMask = rule?.weekdaysMask ?? WeekdayMask.all;
-    _activeHoursEnabled = rule?.hasActiveHours ?? false;
-    _activeStartMinutes = rule?.activeHoursStartMinutes ?? (8 * 60);
-    _activeEndMinutes = rule?.activeHoursEndMinutes ?? (22 * 60);
-    _timezoneAnchor = existing?.timezoneAnchor ?? TimezoneAnchor.wallClock;
-    _endAt = rule?.endAt;
   }
 
   @override
   void dispose() {
     _titleController.dispose();
     _notesController.dispose();
-    _countdownMinutesController.dispose();
+    _countdownValueController.dispose();
     _intervalValueController.dispose();
     _maxOccurrencesController.dispose();
     super.dispose();
@@ -141,7 +141,9 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   }
 
   Future<void> _pickActiveMinutes(bool isStart) async {
-    final current = isStart ? _activeStartMinutes : _activeEndMinutes;
+    final current = isStart
+        ? _recurringDraft.activeStartMinutes
+        : _recurringDraft.activeEndMinutes;
     final picked = await showTimePicker(
       context: context,
       initialTime: TimeOfDay(hour: current ~/ 60, minute: current % 60),
@@ -152,9 +154,9 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     final minutes = (picked.hour * 60) + picked.minute;
     setState(() {
       if (isStart) {
-        _activeStartMinutes = minutes;
+        _recurringDraft.activeStartMinutes = minutes;
       } else {
-        _activeEndMinutes = minutes;
+        _recurringDraft.activeEndMinutes = minutes;
       }
     });
   }
@@ -163,7 +165,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     final now = widget.coordinator.currentTime;
     final picked = await showDatePicker(
       context: context,
-      initialDate: _endAt ?? _selectedDateTime,
+      initialDate: _recurringDraft.endAt ?? _selectedDateTime,
       firstDate: DateTime(now.year, now.month, now.day),
       lastDate: DateTime(now.year + 10),
     );
@@ -171,18 +173,35 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       return;
     }
     setState(() {
-      _endAt = DateTime(picked.year, picked.month, picked.day, 23, 59);
+      _recurringDraft.endAt = DateTime(
+        picked.year,
+        picked.month,
+        picked.day,
+        23,
+        59,
+      );
     });
   }
 
   void _applyCountdownPreset(int minutes) {
     setState(() {
-      _countdownMinutesController.text = minutes.toString();
+      _countdownUsesHours = false;
+      _countdownValueController.text = minutes.toString();
       _selectedDateTime = widget.coordinator.currentTime.add(
         Duration(minutes: minutes),
       );
       _validationError = null;
     });
+  }
+
+  void _syncCountdownPreview() {
+    final parsed = int.tryParse(_countdownValueController.text.trim());
+    if (parsed != null && parsed > 0) {
+      final offset = _countdownUsesHours
+          ? Duration(hours: parsed)
+          : Duration(minutes: parsed);
+      _selectedDateTime = widget.coordinator.currentTime.add(offset);
+    }
   }
 
   Future<void> _save() async {
@@ -192,119 +211,117 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       return;
     }
 
+    try {
+      setState(() => _validationError = null);
+      switch (_kind) {
+        case ReminderKind.countdown:
+          await _saveCountdown(title);
+        case ReminderKind.recurring:
+          await _saveRecurring(title);
+        case ReminderKind.oneShotDatetime:
+          await _saveOneShot(title);
+      }
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
+    } on ArgumentError catch (err) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _validationError = err.message?.toString() ?? 'Invalid input';
+        });
+      }
+    }
+  }
+
+  Future<void> _saveCountdown(String title) async {
+    final raw = int.tryParse(_countdownValueController.text.trim());
+    if (raw == null || raw < 1) {
+      throw ArgumentError(
+        _countdownUsesHours
+            ? 'Enter at least 1 hour'
+            : 'Enter at least 1 minute',
+      );
+    }
+    final offset = _countdownUsesHours
+        ? Duration(hours: raw)
+        : Duration(minutes: raw);
+    setState(() => _saving = true);
+    final input = CountdownReminderInput(
+      title: title,
+      notes: _notesController.text,
+      offset: offset,
+      alertMode: _alertMode,
+      sticky: _sticky,
+    );
+    final existing = widget.existing;
+    if (existing == null) {
+      await widget.coordinator.createCountdownReminder(input);
+    } else {
+      await widget.coordinator.updateCountdownReminder(
+        id: existing.id,
+        input: input,
+      );
+    }
+  }
+
+  Future<void> _saveRecurring(String title) async {
+    final rule = _recurringDraft.buildValidatedRule();
+    final now = widget.coordinator.currentTime;
+    final existing = widget.existing;
+    final firstTrigger =
+        existing == null && !_selectedDateTime.isAfter(now)
+        ? ScheduleCalculator.computeNextTrigger(
+                anchorTime: now,
+                rule: rule,
+                totalIssuedCount: 0,
+              ) ??
+              now
+        : _selectedDateTime;
+
+    setState(() => _saving = true);
+    final input = RecurringScheduleInput(
+      title: title,
+      notes: _notesController.text,
+      firstTriggerAt: firstTrigger,
+      rule: rule,
+      alertMode: _alertMode,
+      sticky: _sticky,
+      timezoneAnchor: _recurringDraft.timezoneAnchor,
+    );
+    if (existing == null) {
+      await widget.coordinator.createRecurringSchedule(input);
+    } else {
+      await widget.coordinator.updateRecurringSchedule(
+        id: existing.id,
+        input: input,
+      );
+    }
+  }
+
+  Future<void> _saveOneShot(String title) async {
     final now = widget.coordinator.currentTime;
     final existing = widget.existing;
     final allowsPastDue = existing?.state == ReminderState.due;
-
-    if (_kind == ReminderKind.countdown) {
-      final offsetMinutes = int.tryParse(
-        _countdownMinutesController.text.trim(),
-      );
-      if (offsetMinutes == null || offsetMinutes < 1) {
-        setState(() => _validationError = 'Enter at least 1 minute');
-        return;
-      }
-      setState(() {
-        _validationError = null;
-        _saving = true;
-      });
-      await widget.coordinator.createCountdownReminder(
-        CountdownReminderInput(
-          title: title,
-          notes: _notesController.text,
-          offset: Duration(minutes: offsetMinutes),
-          alertMode: _alertMode,
-          sticky: _sticky,
-        ),
-      );
-    } else if (_kind == ReminderKind.recurring) {
-      final intervalValue = int.tryParse(_intervalValueController.text.trim());
-      if (intervalValue == null || intervalValue < 1) {
-        setState(() => _validationError = 'Interval must be at least 1');
-        return;
-      }
-      if ((_weekdaysMask & WeekdayMask.all) == 0) {
-        setState(() => _validationError = 'Select at least one weekday');
-        return;
-      }
-      final maxRaw = _maxOccurrencesController.text.trim();
-      final maxOccurrences = maxRaw.isEmpty ? null : int.tryParse(maxRaw);
-      if (maxRaw.isNotEmpty && (maxOccurrences == null || maxOccurrences < 1)) {
-        setState(() => _validationError = 'Max count must be positive');
-        return;
-      }
-      final rule = ScheduleRule(
-        intervalValue: intervalValue,
-        intervalUnit: _intervalUnit,
-        anchorMode: _anchorMode,
-        activeHoursStartMinutes: _activeHoursEnabled
-            ? _activeStartMinutes
-            : null,
-        activeHoursEndMinutes: _activeHoursEnabled ? _activeEndMinutes : null,
-        weekdaysMask: _weekdaysMask,
-        endAt: _endAt,
-        maxOccurrences: maxOccurrences,
-      );
-      final firstTrigger =
-          existing == null && !_selectedDateTime.isAfter(now)
-          ? ScheduleCalculator.computeNextTrigger(
-                  anchorTime: now,
-                  rule: rule,
-                  totalIssuedCount: 0,
-                ) ??
-                now
-          : _selectedDateTime;
-
-      setState(() {
-        _validationError = null;
-        _saving = true;
-      });
-      final input = RecurringReminderInput(
-        title: title,
-        notes: _notesController.text,
-        firstTriggerAt: firstTrigger,
-        rule: rule,
-        alertMode: _alertMode,
-        sticky: _sticky,
-        timezoneAnchor: _timezoneAnchor,
-      );
-      if (existing == null) {
-        await widget.coordinator.createRecurringReminder(input);
-      } else {
-        await widget.coordinator.updateRecurringReminder(
-          id: existing.id,
-          input: input,
-        );
-      }
-    } else {
-      if (!allowsPastDue && !_selectedDateTime.isAfter(now)) {
-        setState(() => _validationError = 'Choose a future date and time');
-        return;
-      }
-      setState(() {
-        _validationError = null;
-        _saving = true;
-      });
-      final input = OneShotReminderInput(
-        title: title,
-        notes: _notesController.text,
-        triggerAt: _selectedDateTime,
-        alertMode: _alertMode,
-        sticky: _sticky,
-        timezoneAnchor: _timezoneAnchor,
-      );
-      if (existing == null) {
-        await widget.coordinator.createOneShotReminder(input);
-      } else {
-        await widget.coordinator.updateOneShotReminder(
-          id: existing.id,
-          input: input,
-        );
-      }
+    if (!allowsPastDue && !_selectedDateTime.isAfter(now)) {
+      throw ArgumentError('Choose a future date and time');
     }
-
-    if (mounted) {
-      Navigator.of(context).pop();
+    setState(() => _saving = true);
+    final input = OneShotReminderInput(
+      title: title,
+      notes: _notesController.text,
+      triggerAt: _selectedDateTime,
+      alertMode: _alertMode,
+      sticky: _sticky,
+      timezoneAnchor: _recurringDraft.timezoneAnchor,
+    );
+    if (existing == null) {
+      await widget.coordinator.createOneShotReminder(input);
+    } else {
+      await widget.coordinator.updateOneShotReminder(
+        id: existing.id,
+        input: input,
+      );
     }
   }
 
@@ -361,7 +378,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                     Row(
                       children: [
                         Expanded(
-                          child: _ModeToggleButton(
+                          child: RetroTogglePill(
                             key: const Key('kind_datetime_tab'),
                             label: 'Datetime',
                             selected: _kind == ReminderKind.oneShotDatetime,
@@ -373,25 +390,20 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                         ),
                         const SizedBox(width: 6),
                         Expanded(
-                          child: _ModeToggleButton(
+                          child: RetroTogglePill(
                             key: const Key('kind_countdown_tab'),
                             label: 'Countdown',
                             selected: _kind == ReminderKind.countdown,
                             activeColor: accent,
                             onTap: () {
                               setState(() => _kind = ReminderKind.countdown);
-                              _applyCountdownPreset(
-                                int.tryParse(
-                                      _countdownMinutesController.text,
-                                    ) ??
-                                    15,
-                              );
+                              _syncCountdownPreview();
                             },
                           ),
                         ),
                         const SizedBox(width: 6),
                         Expanded(
-                          child: _ModeToggleButton(
+                          child: RetroTogglePill(
                             key: const Key('kind_recurring_tab'),
                             label: 'Recurring',
                             selected: _kind == ReminderKind.recurring,
@@ -456,22 +468,45 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                       ],
                     ),
                     const SizedBox(height: 8),
-                    TextField(
-                      key: const Key('countdown_custom_minutes_field'),
-                      controller: _countdownMinutesController,
-                      keyboardType: TextInputType.number,
-                      onChanged: (raw) {
-                        final parsed = int.tryParse(raw.trim());
-                        if (parsed != null && parsed > 0) {
-                          setState(() {
-                            _selectedDateTime = widget.coordinator.currentTime
-                                .add(Duration(minutes: parsed));
-                          });
-                        }
-                      },
-                      decoration: const InputDecoration(
-                        labelText: 'Minutes from now',
-                      ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('countdown_custom_minutes_field'),
+                            controller: _countdownValueController,
+                            keyboardType: TextInputType.number,
+                            onChanged: (_) =>
+                                setState(_syncCountdownPreview),
+                            decoration: InputDecoration(
+                              labelText: _countdownUsesHours
+                                  ? 'Hours from now'
+                                  : 'Minutes from now',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        RetroTogglePill(
+                          key: const Key('countdown_unit_min'),
+                          label: 'M',
+                          selected: !_countdownUsesHours,
+                          activeColor: accent,
+                          onTap: () => setState(() {
+                            _countdownUsesHours = false;
+                            _syncCountdownPreview();
+                          }),
+                        ),
+                        const SizedBox(width: 6),
+                        RetroTogglePill(
+                          key: const Key('countdown_unit_hr'),
+                          label: 'H',
+                          selected: _countdownUsesHours,
+                          activeColor: accent,
+                          onTap: () => setState(() {
+                            _countdownUsesHours = true;
+                            _syncCountdownPreview();
+                          }),
+                        ),
+                      ],
                     ),
                   ] else ...[
                     Row(
@@ -511,53 +546,37 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                   if (_kind == ReminderKind.recurring) ...[
                     const SizedBox(height: 12),
                     RecurringRuleFields(
+                      draft: _recurringDraft,
                       intervalController: _intervalValueController,
-                      intervalUnit: _intervalUnit,
-                      anchorMode: _anchorMode,
-                      weekdaysMask: _weekdaysMask,
-                      activeHoursEnabled: _activeHoursEnabled,
-                      activeStartMinutes: _activeStartMinutes,
-                      activeEndMinutes: _activeEndMinutes,
-                      timezoneAnchor: _timezoneAnchor,
                       maxOccurrencesController: _maxOccurrencesController,
-                      endAt: _endAt,
-                      onUnitChanged: (unit) =>
-                          setState(() => _intervalUnit = unit),
-                      onAnchorChanged: (anchor) =>
-                          setState(() => _anchorMode = anchor),
-                      onWeekdaysChanged: (mask) =>
-                          setState(() => _weekdaysMask = mask),
-                      onActiveHoursToggled: (v) =>
-                          setState(() => _activeHoursEnabled = v),
+                      onChanged: () => setState(() {}),
                       onPickActiveStart: () => _pickActiveMinutes(true),
                       onPickActiveEnd: () => _pickActiveMinutes(false),
-                      onTimezoneAnchorChanged: (tz) =>
-                          setState(() => _timezoneAnchor = tz),
                       onPickEndAt: _pickEndAt,
-                      onClearEndAt: () => setState(() => _endAt = null),
-                      onIntervalChanged: () => setState(() {}),
                     ),
                   ],
                   const SizedBox(height: 12),
                   Row(
                     children: [
                       Expanded(
-                        child: _ModeToggleButton(
+                        child: RetroTogglePill(
                           key: const Key('alert_mode_normal_button'),
                           label: 'Normal',
                           selected: _alertMode == AlertMode.normal,
                           activeColor: accent,
+                          padding: const EdgeInsets.symmetric(vertical: 10),
                           onTap: () =>
                               setState(() => _alertMode = AlertMode.normal),
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: _ModeToggleButton(
+                        child: RetroTogglePill(
                           key: const Key('alert_mode_alarm_button'),
                           label: 'Alarm',
                           selected: _alertMode == AlertMode.alarm,
                           activeColor: TooDooColors.urgencyCoral,
+                          padding: const EdgeInsets.symmetric(vertical: 10),
                           onTap: () =>
                               setState(() => _alertMode = AlertMode.alarm),
                         ),
@@ -607,50 +626,6 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
             child: Text(isEditing ? 'Update Reminder' : 'Save Reminder'),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _ModeToggleButton extends StatelessWidget {
-  const _ModeToggleButton({
-    super.key,
-    required this.label,
-    required this.selected,
-    required this.activeColor,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final Color activeColor;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        decoration: BoxDecoration(
-          color: selected
-              ? activeColor.withValues(alpha: 0.16)
-              : TooDooColors.surfaceElevated,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: selected ? activeColor : TooDooColors.border,
-          ),
-        ),
-        alignment: Alignment.center,
-        child: Text(
-          label,
-          style: TooDooTheme.monoNumeric.copyWith(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: selected ? activeColor : TooDooColors.textMuted,
-          ),
-        ),
       ),
     );
   }

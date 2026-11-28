@@ -40,7 +40,7 @@ void main() {
   }
 
   testWidgets(
-    'user creates Countdown via 15m chip in + sheet and sees it in Scheduled',
+    'user creates Countdown via 15m chip, creates custom hour Countdown, and edits without duplicating',
     (tester) async {
       final env = await pumpApp(tester);
 
@@ -56,30 +56,40 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('countdown_chip_15m')));
       await tester.pumpAndSettle();
-
       await tester.tap(find.byKey(const Key('quick_create_save_button')));
       await tester.pumpAndSettle();
 
-      expect(find.text('brew tea'), findsOneWidget);
-      expect(
-        env.coordinator.scheduledReminders.single.kind,
-        ReminderKind.countdown,
+      expect(env.coordinator.scheduledReminders.length, 1);
+      final tea = env.coordinator.scheduledReminders.single;
+      expect(tea.kind, ReminderKind.countdown);
+      expect(tea.scheduledAt, DateTime(2026, 11, 29, 10, 15));
+
+      // Edit existing Countdown using Hours unit (2H -> 12:00).
+      await tester.tap(find.byKey(Key('reminder_card_${tea.id}')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('countdown_unit_hr')));
+      await tester.enterText(
+        find.byKey(const Key('countdown_custom_minutes_field')),
+        '2',
       );
+      await tester.tap(find.byKey(const Key('quick_create_save_button')));
+      await tester.pumpAndSettle();
+
+      expect(env.coordinator.scheduledReminders.length, 1);
       expect(
         env.coordinator.scheduledReminders.single.scheduledAt,
-        DateTime(2026, 11, 29, 10, 15),
+        DateTime(2026, 11, 29, 12, 0),
       );
     },
   );
 
   testWidgets(
-    'user sees <5m battery warning when setting 2m recurring schedule, sees Recurring section, and sees Missed x2 badge',
+    'validates <1 interval rejection, shows <5m warning on 1m boundary, hides warning at 5m, and displays Missed x2 on fired Due card',
     (tester) async {
       final env = await pumpApp(tester);
 
       await tester.tap(find.byKey(const Key('thumb_add_button')));
       await tester.pumpAndSettle();
-
       await tester.tap(find.byKey(const Key('kind_recurring_tab')));
       await tester.pumpAndSettle();
 
@@ -87,34 +97,55 @@ void main() {
         find.byKey(const Key('quick_create_title_field')),
         'stretch',
       );
+
+      // 0 minutes is rejected.
       await tester.enterText(
         find.byKey(const Key('recurring_interval_value_field')),
-        '2',
+        '0',
       );
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('quick_create_save_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Interval must be at least 1'), findsOneWidget);
 
-      // Selecting < 5 minutes surfaces the battery/cadence warning.
+      // 5 minutes clears the <5m warning.
+      await tester.enterText(
+        find.byKey(const Key('recurring_interval_value_field')),
+        '5',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('short_interval_warning_banner')),
+        findsNothing,
+      );
+
+      // 1 minute boundary shows the <5m warning and saves cleanly.
+      await tester.enterText(
+        find.byKey(const Key('recurring_interval_value_field')),
+        '1',
+      );
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('short_interval_warning_banner')),
         findsOneWidget,
       );
 
-      // Save 2m recurring schedule.
       await tester.tap(find.byKey(const Key('quick_create_save_button')));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('recurring_section_header')), findsOneWidget);
-      expect(find.text('EVERY 2M'), findsOneWidget);
+      expect(find.text('EVERY 1M'), findsOneWidget);
 
-      // Fire initial + second overlapping occurrence to verify Missed x2 badge.
-      final rec = env.coordinator.recurringReminders.single;
+      // Fire 10:01 and coalesce 10:02; Due card shows original fired 10:01 + Missed x2.
+      final rec = env.coordinator.recurringSchedules.single;
       env.clock.setNow(rec.scheduledAt);
       await env.coordinator.fireDueReminders();
-      env.clock.advance(const Duration(minutes: 2));
+      env.clock.advance(const Duration(minutes: 1));
       await env.coordinator.fireDueReminders();
       await tester.pumpAndSettle();
 
       expect(find.text('MISSED ×2'), findsOneWidget);
+      expect(find.text('2026-11-29 10:01'), findsOneWidget);
     },
   );
 
@@ -122,8 +153,8 @@ void main() {
     'HomeScreen displays Active Hours badge for recurring schedules',
     (tester) async {
       final env = await pumpApp(tester);
-      await env.coordinator.createRecurringReminder(
-        RecurringReminderInput(
+      await env.coordinator.createRecurringSchedule(
+        RecurringScheduleInput(
           title: 'drink water',
           firstTriggerAt: DateTime(2026, 11, 29, 11, 0),
           rule: const ScheduleRule(

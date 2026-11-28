@@ -1,31 +1,20 @@
 import 'reminder.dart';
 
-T _scheduleEnumByKey<T>(
-  List<T> values,
-  String Function(T) keyOf,
-  String raw,
-  String typeName,
-) {
-  return values.firstWhere(
-    (v) => keyOf(v) == raw,
-    orElse: () => throw ArgumentError('Unknown $typeName: $raw'),
-  );
-}
-
 /// Time unit for a [ScheduleRule].
 enum IntervalUnit {
-  minutes('minutes'),
-  hours('hours'),
-  days('days'),
-  weeks('weeks'),
-  months('months');
+  minutes('minutes', 'M'),
+  hours('hours', 'H'),
+  days('days', 'D'),
+  weeks('weeks', 'W'),
+  months('months', 'MO');
 
-  const IntervalUnit(this.storageKey);
+  const IntervalUnit(this.storageKey, this.shortCode);
 
   final String storageKey;
+  final String shortCode;
 
   static IntervalUnit fromStorageKey(String raw) =>
-      _scheduleEnumByKey(values, (v) => v.storageKey, raw, 'IntervalUnit');
+      enumByStorageKey(values, (v) => v.storageKey, raw, 'IntervalUnit');
 }
 
 /// Determines how a [Recurring Schedule] computes its next [Occurrence].
@@ -38,20 +27,18 @@ enum AnchorMode {
   final String storageKey;
 
   static AnchorMode fromStorageKey(String raw) =>
-      _scheduleEnumByKey(values, (v) => v.storageKey, raw, 'AnchorMode');
+      enumByStorageKey(values, (v) => v.storageKey, raw, 'AnchorMode');
 }
 
-/// Resolution status recorded on a past [Occurrence].
+/// Resolution status recorded on a completed [Occurrence].
 enum OccurrenceResolution {
-  completed('completed'),
-  skipped('skipped'),
-  archived('archived');
+  completed('completed');
 
   const OccurrenceResolution(this.storageKey);
 
   final String storageKey;
 
-  static OccurrenceResolution fromStorageKey(String raw) => _scheduleEnumByKey(
+  static OccurrenceResolution fromStorageKey(String raw) => enumByStorageKey(
     values,
     (v) => v.storageKey,
     raw,
@@ -77,23 +64,13 @@ abstract final class WeekdayMask {
     }
     return (mask & (1 << (weekday - 1))) != 0;
   }
+}
 
-  static String formatLabel(int? mask) {
-    if (mask == null || mask == all) {
-      return 'Every day';
-    }
-    if (mask == weekdays) {
-      return 'Mon-Fri';
-    }
-    const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    final active = <String>[];
-    for (var i = 0; i < 7; i++) {
-      if ((mask & (1 << i)) != 0) {
-        active.add(labels[i]);
-      }
-    }
-    return active.join(', ');
-  }
+/// Formats minutes since midnight as `HH:MM`.
+String formatMinutesOfDay(int totalMinutes) {
+  final hour = (totalMinutes ~/ 60).toString().padLeft(2, '0');
+  final minute = (totalMinutes % 60).toString().padLeft(2, '0');
+  return '$hour:$minute';
 }
 
 /// Repeat configuration for a recurring [Reminder].
@@ -107,7 +84,7 @@ class ScheduleRule {
     this.weekdaysMask,
     this.endAt,
     this.maxOccurrences,
-    this.completedOccurrences = 0,
+    this.issuedOccurrences = 0,
   });
 
   final int intervalValue;
@@ -118,7 +95,7 @@ class ScheduleRule {
   final int? weekdaysMask;
   final DateTime? endAt;
   final int? maxOccurrences;
-  final int completedOccurrences;
+  final int issuedOccurrences;
 
   /// True when sub-5-minute intervals require a battery/cadence warning.
   bool get requiresShortIntervalWarning =>
@@ -129,27 +106,23 @@ class ScheduleRule {
       activeHoursStartMinutes != null && activeHoursEndMinutes != null;
 
   /// Compact retro badge label such as `EVERY 30M` or `EVERY 2H`.
-  String formatIntervalBadge() {
-    final suffix = switch (intervalUnit) {
-      IntervalUnit.minutes => 'M',
-      IntervalUnit.hours => 'H',
-      IntervalUnit.days => 'D',
-      IntervalUnit.weeks => 'W',
-      IntervalUnit.months => 'MO',
-    };
-    return 'EVERY $intervalValue$suffix';
-  }
+  String formatIntervalBadge() =>
+      'EVERY $intervalValue${intervalUnit.shortCode}';
 
   /// Formatted daily active hours label (`08:00-22:00`), or null if unset.
   String? formatActiveHoursLabel() {
     if (!hasActiveHours) {
       return null;
     }
-    return '${_formatMinutesOfDay(activeHoursStartMinutes!)}-'
-        '${_formatMinutesOfDay(activeHoursEndMinutes!)}';
+    return '${formatMinutesOfDay(activeHoursStartMinutes!)}-'
+        '${formatMinutesOfDay(activeHoursEndMinutes!)}';
   }
 
-  ScheduleRule copyWith({int? completedOccurrences}) {
+  ScheduleRule copyWith({
+    DateTime? endAt,
+    bool clearEndAt = false,
+    int? issuedOccurrences,
+  }) {
     return ScheduleRule(
       intervalValue: intervalValue,
       intervalUnit: intervalUnit,
@@ -157,9 +130,9 @@ class ScheduleRule {
       activeHoursStartMinutes: activeHoursStartMinutes,
       activeHoursEndMinutes: activeHoursEndMinutes,
       weekdaysMask: weekdaysMask,
-      endAt: endAt,
+      endAt: clearEndAt ? null : (endAt ?? this.endAt),
       maxOccurrences: maxOccurrences,
-      completedOccurrences: completedOccurrences ?? this.completedOccurrences,
+      issuedOccurrences: issuedOccurrences ?? this.issuedOccurrences,
     );
   }
 
@@ -174,7 +147,7 @@ class ScheduleRule {
       'weekdays_mask': weekdaysMask,
       'end_at': endAt?.millisecondsSinceEpoch,
       'max_occurrences': maxOccurrences,
-      'completed_occurrences': completedOccurrences,
+      'issued_occurrences': issuedOccurrences,
     };
   }
 
@@ -193,12 +166,12 @@ class ScheduleRule {
           ? null
           : DateTime.fromMillisecondsSinceEpoch(endMillis),
       maxOccurrences: map['max_occurrences'] as int?,
-      completedOccurrences: (map['completed_occurrences'] as int?) ?? 0,
+      issuedOccurrences: (map['issued_occurrences'] as int?) ?? 0,
     );
   }
 }
 
-/// Logged or active firing of a recurring [Reminder].
+/// A single scheduled Occurrence of a Recurring Schedule.
 class Occurrence {
   const Occurrence({
     required this.id,
@@ -274,7 +247,8 @@ abstract final class ScheduleCalculator {
     if (rule.intervalValue < 1) {
       throw ArgumentError('Interval value must be at least 1');
     }
-    if (rule.weekdaysMask != null && (rule.weekdaysMask! & WeekdayMask.all) == 0) {
+    if (rule.weekdaysMask != null &&
+        (rule.weekdaysMask! & WeekdayMask.all) == 0) {
       throw ArgumentError('At least one weekday must be enabled');
     }
     if (rule.maxOccurrences != null && rule.maxOccurrences! < 1) {
@@ -282,7 +256,7 @@ abstract final class ScheduleCalculator {
     }
   }
 
-  /// Aligns [initial] to satisfy [rule.activeHours] and [rule.weekdaysMask].
+  /// Aligns [initial] to satisfy [rule.hasActiveHours] and [rule.weekdaysMask].
   static DateTime? alignInitialTrigger(DateTime initial, ScheduleRule rule) {
     final aligned = _advanceIntoActiveWindow(initial, rule);
     if (rule.endAt != null && aligned.isAfter(rule.endAt!)) {
@@ -297,7 +271,8 @@ abstract final class ScheduleCalculator {
     required ScheduleRule rule,
     required int totalIssuedCount,
   }) {
-    if (rule.maxOccurrences != null && totalIssuedCount >= rule.maxOccurrences!) {
+    if (rule.maxOccurrences != null &&
+        totalIssuedCount >= rule.maxOccurrences!) {
       return null;
     }
     final stepped = _stepInterval(
@@ -323,26 +298,22 @@ abstract final class ScheduleCalculator {
       case IntervalUnit.hours:
         return base.add(Duration(hours: value));
       case IntervalUnit.days:
-        return DateTime(
+        return _constructDateTime(
+          base.isUtc,
           base.year,
           base.month,
           base.day + value,
           base.hour,
           base.minute,
-          base.second,
-          base.millisecond,
-          base.microsecond,
         );
       case IntervalUnit.weeks:
-        return DateTime(
+        return _constructDateTime(
+          base.isUtc,
           base.year,
           base.month,
           base.day + (value * 7),
           base.hour,
           base.minute,
-          base.second,
-          base.millisecond,
-          base.microsecond,
         );
       case IntervalUnit.months:
         return _addMonthsClamped(base, value);
@@ -355,15 +326,13 @@ abstract final class ScheduleCalculator {
     final targetMonth = (totalMonths % 12) + 1;
     final lastDayOfMonth = DateTime(targetYear, targetMonth + 1, 0).day;
     final targetDay = base.day <= lastDayOfMonth ? base.day : lastDayOfMonth;
-    return DateTime(
+    return _constructDateTime(
+      base.isUtc,
       targetYear,
       targetMonth,
       targetDay,
       base.hour,
       base.minute,
-      base.second,
-      base.millisecond,
-      base.microsecond,
     );
   }
 
@@ -374,8 +343,9 @@ abstract final class ScheduleCalculator {
     var current = candidate;
     for (var guard = 0; guard < 3660; guard++) {
       if (!WeekdayMask.allowsWeekday(rule.weekdaysMask, current.weekday)) {
-        final startMinute = rule.activeHoursStartMinutes ?? 0;
-        current = _dateAtMinuteOfDay(current, startMinute, dayOffset: 1);
+        final preservedMinute =
+            rule.activeHoursStartMinutes ?? (current.hour * 60 + current.minute);
+        current = _dateAtMinuteOfDay(current, preservedMinute, dayOffset: 1);
         continue;
       }
 
@@ -398,7 +368,6 @@ abstract final class ScheduleCalculator {
         }
         return current;
       } else {
-        // Overnight window (e.g., 20:00..04:00): gap is (end, start).
         if (minuteOfDay > end && minuteOfDay < start) {
           current = _dateAtMinuteOfDay(current, start);
           continue;
@@ -414,16 +383,26 @@ abstract final class ScheduleCalculator {
     int minuteOfDay, {
     int dayOffset = 0,
   }) {
-    final hour = minuteOfDay ~/ 60;
-    final minute = minuteOfDay % 60;
-    return base.isUtc
-        ? DateTime.utc(base.year, base.month, base.day + dayOffset, hour, minute)
-        : DateTime(base.year, base.month, base.day + dayOffset, hour, minute);
+    return _constructDateTime(
+      base.isUtc,
+      base.year,
+      base.month,
+      base.day + dayOffset,
+      minuteOfDay ~/ 60,
+      minuteOfDay % 60,
+    );
   }
-}
 
-String _formatMinutesOfDay(int totalMinutes) {
-  final hour = (totalMinutes ~/ 60).toString().padLeft(2, '0');
-  final minute = (totalMinutes % 60).toString().padLeft(2, '0');
-  return '$hour:$minute';
+  static DateTime _constructDateTime(
+    bool isUtc,
+    int year,
+    int month,
+    int day,
+    int hour,
+    int minute,
+  ) {
+    return isUtc
+        ? DateTime.utc(year, month, day, hour, minute)
+        : DateTime(year, month, day, hour, minute);
+  }
 }

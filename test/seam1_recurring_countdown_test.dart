@@ -31,9 +31,9 @@ void main() {
       await coordinator.initialize();
 
       final countdown = await coordinator.createCountdownReminder(
-        CountdownReminderInput(
+        const CountdownReminderInput(
           title: 'check laundry',
-          offset: const Duration(minutes: 45),
+          offset: Duration(minutes: 45),
           alertMode: AlertMode.normal,
           sticky: true,
         ),
@@ -68,12 +68,11 @@ void main() {
       );
       await coordinator.initialize();
 
-      // Every 30 minutes, Mon-Fri, Active Hours 08:00-22:00, starting Fri 21:30.
-      final recurring = await coordinator.createRecurringReminder(
-        RecurringReminderInput(
+      final recurring = await coordinator.createRecurringSchedule(
+        RecurringScheduleInput(
           title: 'hydrate',
           firstTriggerAt: DateTime(2026, 11, 27, 21, 30),
-          rule: ScheduleRule(
+          rule: const ScheduleRule(
             intervalValue: 30,
             intervalUnit: IntervalUnit.minutes,
             anchorMode: AnchorMode.fixedClock,
@@ -86,12 +85,13 @@ void main() {
         ),
       );
 
-      expect(coordinator.recurringReminders.single.id, recurring.id);
+      expect(coordinator.recurringSchedules.single.id, recurring.id);
 
       // 21:30 fires Occurrence #1.
       clock.setNow(DateTime(2026, 11, 27, 21, 30));
       await coordinator.fireDueReminders();
       expect(coordinator.dueReminders.single.missedCount, 1);
+      expect(coordinator.dueReminders.single.scheduledAt, DateTime(2026, 11, 27, 21, 30));
       expect(bridge.shownStickyNotifications.last.missedCount, 1);
 
       // User misses 21:30; at 22:00 Occurrence #2 coalesces into Missed x2.
@@ -101,9 +101,9 @@ void main() {
       expect(coordinator.dueReminders.single.missedCount, 2);
       expect(bridge.shownStickyNotifications.last.missedCount, 2);
 
-      // Next scheduled trigger jumps over weekend (Sat/Sun) to Mon 2026-11-30 08:00.
+      // Next scheduled occurrence jumps over weekend (Sat/Sun) to Mon 2026-11-30 08:00.
       expect(
-        coordinator.dueReminders.single.scheduledAt,
+        coordinator.dueReminders.single.nextOccurrenceAt,
         DateTime(2026, 11, 30, 8, 0),
       );
 
@@ -122,6 +122,58 @@ void main() {
   );
 
   test(
+    'weekday skip without Active Hours preserves time of day and maxOccurrences counts coalesced occurrences accurately',
+    () async {
+      final db = await AppDatabase.openForTesting(databaseFactoryFfi);
+      addTearDown(db.close);
+
+      // Friday 2026-11-27 09:00
+      final clock = FakeClock(DateTime(2026, 11, 27, 9, 0));
+      final bridge = RecordingPlatformBridge();
+      final coordinator = ReminderCoordinator(
+        repository: SqliteReminderRepository(db),
+        clock: clock,
+        platformBridge: bridge,
+      );
+      await coordinator.initialize();
+
+      // Daily Mon-Fri at 09:30 with no Active Hours and maxOccurrences = 2.
+      final daily = await coordinator.createRecurringSchedule(
+        RecurringScheduleInput(
+          title: 'standup',
+          firstTriggerAt: DateTime(2026, 11, 27, 9, 30),
+          rule: const ScheduleRule(
+            intervalValue: 1,
+            intervalUnit: IntervalUnit.days,
+            anchorMode: AnchorMode.fixedClock,
+            weekdaysMask: WeekdayMask.weekdays,
+            maxOccurrences: 2,
+          ),
+        ),
+      );
+
+      // Fri 09:30 fires (#1). Next occurrence skips Sat/Sun and preserves 09:30 on Mon.
+      clock.setNow(DateTime(2026, 11, 27, 9, 30));
+      await coordinator.fireDueReminders();
+      expect(
+        coordinator.dueReminders.single.nextOccurrenceAt,
+        DateTime(2026, 11, 30, 9, 30),
+      );
+
+      // User misses Fri AND Mon (#2); Mon 09:30 coalesces -> maxOccurrences (2) reached!
+      clock.setNow(DateTime(2026, 11, 30, 9, 30));
+      await coordinator.fireDueReminders();
+      expect(coordinator.dueReminders.single.missedCount, 2);
+      expect(coordinator.dueReminders.single.nextOccurrenceAt, isNull);
+
+      // Completing finishes the series instead of issuing a 3rd occurrence.
+      final completed = await coordinator.completeReminder(daily.id);
+      expect(completed.state, ReminderState.completed);
+      expect(coordinator.recurringSchedules, isEmpty);
+    },
+  );
+
+  test(
     'After Completion anchor computes next trigger from completion time and respects maxOccurrences',
     () async {
       final db = await AppDatabase.openForTesting(databaseFactoryFfi);
@@ -136,11 +188,11 @@ void main() {
       );
       await coordinator.initialize();
 
-      final recurring = await coordinator.createRecurringReminder(
-        RecurringReminderInput(
+      final recurring = await coordinator.createRecurringSchedule(
+        RecurringScheduleInput(
           title: 'take vitamin',
           firstTriggerAt: DateTime(2026, 11, 29, 10, 0),
-          rule: ScheduleRule(
+          rule: const ScheduleRule(
             intervalValue: 2,
             intervalUnit: IntervalUnit.hours,
             anchorMode: AnchorMode.afterCompletion,
@@ -161,22 +213,23 @@ void main() {
       // Second occurrence fires at 12:45 and completing hits maxOccurrences=2.
       clock.setNow(DateTime(2026, 11, 29, 12, 45));
       await coordinator.fireDueReminders();
-      final finished = await coordinator.completeReminder(recurring.id);
-      expect(finished.state, ReminderState.completed);
-      expect(coordinator.recurringReminders, isEmpty);
+      final completed = await coordinator.completeReminder(recurring.id);
+      expect(completed.state, ReminderState.completed);
+      expect(coordinator.recurringSchedules, isEmpty);
     },
   );
 
   test(
-    'timezone change shifts wall_clock reminders to keep local hour while keeping utc_instant fixed',
+    'timezone and DST shifts preserve wall_clock schedule times + endAt while keeping utc_instant and relative snooze fixed',
     () async {
       final db = await AppDatabase.openForTesting(databaseFactoryFfi);
       addTearDown(db.close);
 
-      // Start in UTC+8 at 2026-11-29 10:00 local (02:00 UTC).
+      // Start in EST (UTC-5) at 2026-03-07 10:00 local (15:00 UTC).
       final clock = FakeClock(
-        DateTime.utc(2026, 11, 29, 2, 0),
-        utcOffset: const Duration(hours: 8),
+        DateTime.utc(2026, 3, 7, 15, 0),
+        timeZoneId: 'America/New_York',
+        utcOffset: const Duration(hours: -5),
       );
       final bridge = RecordingPlatformBridge();
       final coordinator = ReminderCoordinator(
@@ -186,12 +239,17 @@ void main() {
       );
       await coordinator.initialize();
 
-      // 2026-11-30 15:00 in UTC+8 == 2026-11-30 07:00 UTC.
-      final targetUtc = DateTime.utc(2026, 11, 30, 7, 0);
-      final wallClock = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'local 3pm',
-          triggerAt: targetUtc,
+      // 2026-03-08 15:00 in EST (UTC-5) == 2026-03-08 20:00 UTC.
+      final targetUtc = DateTime.utc(2026, 3, 8, 20, 0);
+      final wallRecurring = await coordinator.createRecurringSchedule(
+        RecurringScheduleInput(
+          title: 'afternoon check',
+          firstTriggerAt: targetUtc,
+          rule: ScheduleRule(
+            intervalValue: 1,
+            intervalUnit: IntervalUnit.days,
+            endAt: DateTime.utc(2026, 3, 10, 20, 0),
+          ),
           timezoneAnchor: TimezoneAnchor.wallClock,
         ),
       );
@@ -202,22 +260,53 @@ void main() {
           timezoneAnchor: TimezoneAnchor.utcInstant,
         ),
       );
+      final snoozedWall = await coordinator.createOneShotReminder(
+        OneShotReminderInput(
+          title: 'snoozed item',
+          triggerAt: DateTime.utc(2026, 3, 7, 15, 10),
+          timezoneAnchor: TimezoneAnchor.wallClock,
+        ),
+      );
+      clock.setNow(DateTime.utc(2026, 3, 7, 15, 10));
+      await coordinator.fireDueReminders();
+      await coordinator.snoozeReminder(
+        snoozedWall.id,
+        const Duration(minutes: 30),
+      );
+      final snoozeInstantBefore = coordinator.scheduledReminders
+          .firstWhere((r) => r.id == snoozedWall.id)
+          .snoozedUntil!;
 
-      // Travel to UTC+9: wall_clock adjusts instant by -1h so local wall clock stays 15:00;
-      // utc_instant stays at 07:00 UTC (16:00 local in UTC+9).
-      clock.setTimeZone('Asia/Tokyo', const Duration(hours: 9));
+      // DST spring forward (UTC-5 -> UTC-4): wall_clock shifts -1h (19:00 UTC == 15:00 EDT),
+      // while utc_instant & active relative snooze stay at their exact UTC instants.
+      clock.setTimeZone('America/New_York', const Duration(hours: -4));
       await coordinator.handleTimezoneChanged();
 
-      final updatedWall = coordinator.scheduledReminders
-          .firstWhere((r) => r.id == wallClock.id);
+      final updatedWall = coordinator.recurringSchedules
+          .firstWhere((r) => r.id == wallRecurring.id);
       final updatedUtc = coordinator.scheduledReminders
           .firstWhere((r) => r.id == utcAnchored.id);
+      final updatedSnooze = coordinator.scheduledReminders
+          .firstWhere((r) => r.id == snoozedWall.id);
 
-      expect(updatedWall.scheduledAt.toUtc(), DateTime.utc(2026, 11, 30, 6, 0));
-      expect(clock.toWallClock(updatedWall.scheduledAt), DateTime.utc(2026, 11, 30, 15, 0));
-      expect(updatedUtc.scheduledAt.toUtc(), DateTime.utc(2026, 11, 30, 7, 0));
-      expect(clock.toWallClock(updatedUtc.scheduledAt), DateTime.utc(2026, 11, 30, 16, 0));
-      expect(bridge.scheduledTriggers.last.reminderId, wallClock.id);
+      expect(updatedWall.scheduledAt.toUtc(), DateTime.utc(2026, 3, 8, 19, 0));
+      expect(
+        clock.toWallClock(updatedWall.scheduledAt),
+        DateTime.utc(2026, 3, 8, 15, 0),
+      );
+      expect(
+        updatedWall.scheduleRule!.endAt!.toUtc(),
+        DateTime.utc(2026, 3, 10, 19, 0),
+      );
+      expect(updatedUtc.scheduledAt.toUtc(), DateTime.utc(2026, 3, 8, 20, 0));
+      expect(
+        clock.toWallClock(updatedUtc.scheduledAt),
+        DateTime.utc(2026, 3, 8, 16, 0),
+      );
+      expect(
+        updatedSnooze.snoozedUntil!.toUtc(),
+        snoozeInstantBefore.toUtc(),
+      );
     },
   );
 
@@ -236,8 +325,8 @@ void main() {
       );
       await coordinator.initialize();
 
-      final monthly = await coordinator.createRecurringReminder(
-        RecurringReminderInput(
+      final monthly = await coordinator.createRecurringSchedule(
+        RecurringScheduleInput(
           title: 'rent payment',
           firstTriggerAt: DateTime(2026, 1, 31, 10, 0),
           rule: ScheduleRule(
@@ -255,11 +344,11 @@ void main() {
       expect(feb.state, ReminderState.scheduled);
       expect(feb.scheduledAt, DateTime(2026, 2, 28, 10, 0));
 
-      // Mar 28 exceeds endAt (Mar 15), so completing Feb finishes the series.
+      // Mar 28 exceeds endAt (Mar 15), so completing Feb completes the series.
       clock.setNow(DateTime(2026, 2, 28, 10, 0));
       await coordinator.fireDueReminders();
-      final ended = await coordinator.completeReminder(monthly.id);
-      expect(ended.state, ReminderState.completed);
+      final completed = await coordinator.completeReminder(monthly.id);
+      expect(completed.state, ReminderState.completed);
     },
   );
 
