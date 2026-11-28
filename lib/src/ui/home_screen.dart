@@ -5,10 +5,12 @@ import 'package:flutter/material.dart';
 import '../application/reminder_coordinator.dart';
 import '../domain/reminder.dart';
 import 'alarm_queue_card.dart';
+import 'health_check_banner.dart';
 import 'history_trash_screen.dart';
 import 'quick_create_sheet.dart';
 import 'quiet_hours_sheet.dart';
 import 'retro_controls.dart';
+import 'settings_screen.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
@@ -94,6 +96,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => HistoryTrashScreen(coordinator: widget.coordinator),
+      ),
+    );
+  }
+
+  void _openSettings(BuildContext context) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsScreen(coordinator: widget.coordinator),
       ),
     );
   }
@@ -252,10 +262,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           final recurring = coordinator.recurringSchedules
               .where((r) => r.state != ReminderState.due)
               .toList(growable: false);
-          if (!showUnifiedQueue &&
+          final showHealthBanner = !coordinator.healthCheckStatus.isHealthy;
+          final timelineEmpty =
+              !showUnifiedQueue &&
               due.isEmpty &&
               scheduled.isEmpty &&
-              recurring.isEmpty) {
+              recurring.isEmpty;
+          if (!showHealthBanner && timelineEmpty) {
             return Center(
               child: Text(
                 'NO REMINDERS YET',
@@ -273,6 +286,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
             children: [
+              if (showHealthBanner) ...[
+                HealthCheckBanner(
+                  status: coordinator.healthCheckStatus,
+                  onOpenIssue: coordinator.openHealthCheckSetting,
+                ),
+                const SizedBox(height: 14),
+              ],
+              if (timelineEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 96),
+                  child: Center(
+                    child: Text(
+                      'NO REMINDERS YET',
+                      style: TooDooTheme.monoNumeric.copyWith(
+                        fontSize: 13,
+                        letterSpacing: 1.4,
+                        color: TooDooColors.textMuted,
+                      ),
+                    ),
+                  ),
+                ),
               if (showUnifiedQueue) ...[
                 UnifiedAlarmQueueCard(
                   reminders: alarmQueue,
@@ -326,7 +360,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ),
       bottomNavigationBar: _BottomThumbBar(
         onHistoryTap: () => _openHistory(context),
-        onSettingsTap: () => _showPendingFeatureNotice(context, 'Settings'),
+        onSettingsTap: () => _openSettings(context),
         onAddTap: () => _openQuickCreate(context),
         onAssistantTap: () => _showPendingFeatureNotice(context, 'Assistant'),
       ),
@@ -634,6 +668,7 @@ class _BottomThumbBar extends StatelessWidget {
               ),
             ),
             TextButton(
+              key: const Key('thumb_settings_button'),
               onPressed: onSettingsTap,
               child: const Text(
                 'Settings',

@@ -56,6 +56,8 @@ class RecordingPlatformBridge implements PlatformBridge {
   final List<String> canceledNotificationIds = [];
   final List<String> startedAlarmIds = [];
   final List<String> stoppedAlarmIds = [];
+  final List<HealthCheckIssue> openedHealthCheckSettings = [];
+  HealthCheckStatus healthCheckStatus = const HealthCheckStatus.healthy();
 
   @override
   Future<void> scheduleTrigger(PlatformTriggerRequest request) async {
@@ -95,6 +97,16 @@ class RecordingPlatformBridge implements PlatformBridge {
   @override
   Future<void> stopAlarmAlert(String reminderId) async {
     stoppedAlarmIds.add(reminderId);
+  }
+
+  @override
+  Future<HealthCheckStatus> getHealthCheckStatus() async {
+    return healthCheckStatus;
+  }
+
+  @override
+  Future<void> openHealthCheckSetting(HealthCheckIssue issue) async {
+    openedHealthCheckSettings.add(issue);
   }
 }
 

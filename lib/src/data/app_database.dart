@@ -3,7 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 /// Opens and migrates the app-private TooDoo SQLite database.
 class AppDatabase {
-  static const int currentVersion = 4;
+  static const int currentVersion = 5;
   static const String defaultFileName = 'toodoo.db';
 
   /// Opens the persistent on-device SQLite database.
@@ -28,6 +28,7 @@ class AppDatabase {
       path,
       options: OpenDatabaseOptions(
         version: currentVersion,
+        singleInstance: false,
         onConfigure: _onConfigure,
         onCreate: _onCreate,
         onUpgrade: _onUpgrade,
@@ -71,6 +72,7 @@ class AppDatabase {
     );
     await _createV2Tables(db);
     await _createV3Tables(db);
+    await _createV5Tables(db);
   }
 
   static Future<void> _onUpgrade(
@@ -119,6 +121,9 @@ class AppDatabase {
         'ALTER TABLE reminders ADD COLUMN pre_delete_state TEXT',
       );
     }
+    if (oldVersion < 5) {
+      await _createV5Tables(db);
+    }
   }
 
   static Future<void> _createV2Tables(Database db) async {
@@ -163,6 +168,22 @@ class AppDatabase {
         end_minutes INTEGER NOT NULL,
         alarm_behavior TEXT NOT NULL,
         normal_and_nag_behavior TEXT NOT NULL
+      )
+    ''');
+  }
+
+  static Future<void> _createV5Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE app_preferences (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        palette TEXT NOT NULL,
+        default_alert_mode TEXT NOT NULL,
+        default_sticky_normal INTEGER NOT NULL,
+        default_sticky_alarm INTEGER NOT NULL,
+        default_follow_up_nag_max_count INTEGER NOT NULL,
+        selected_chime TEXT NOT NULL,
+        vibration_only INTEGER NOT NULL,
+        mask_lock_screen INTEGER NOT NULL
       )
     ''');
   }

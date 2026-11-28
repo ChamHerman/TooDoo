@@ -1,11 +1,12 @@
 import 'package:sqflite/sqflite.dart';
 
+import '../domain/app_preferences.dart';
 import '../domain/quiet_hours.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
 
 /// Local SQLite repository for persisting [Reminder], [ScheduleRule],
-/// [Occurrence], and global [QuietHoursConfig] records.
+/// [Occurrence], [QuietHoursConfig], and [AppPreferences] records.
 class SqliteReminderRepository {
   const SqliteReminderRepository(this._db);
 
@@ -197,6 +198,87 @@ class SqliteReminderRepository {
       config.toSqlMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  /// Loads global non-secret [AppPreferences], falling back to defaults when unset.
+  Future<AppPreferences> loadPreferences() async {
+    final rows = await _db.query(
+      'app_preferences',
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return const AppPreferences();
+    }
+    return AppPreferences.fromSqlMap(rows.first);
+  }
+
+  /// Persists global non-secret [AppPreferences].
+  Future<void> savePreferences(AppPreferences preferences) async {
+    preferences.validate();
+    await _db.insert(
+      'app_preferences',
+      preferences.toSqlMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Lists every [Reminder] row (all states including Completed/Archived/Deleted)
+  /// with its optional [ScheduleRule] for JSON backup export.
+  Future<List<Reminder>> listAllReminders() async {
+    final rows = await _db.query('reminders', orderBy: 'created_at ASC');
+    if (rows.isEmpty) {
+      return const [];
+    }
+    final ruleRows = await _db.query('schedule_rules');
+    final rulesById = <String, ScheduleRule>{
+      for (final row in ruleRows)
+        row['reminder_id']! as String: ScheduleRule.fromSqlMap(row),
+    };
+    return rows
+        .map(
+          (row) => Reminder.fromSqlMap(
+            row,
+            scheduleRule: rulesById[row['id']! as String],
+          ),
+        )
+        .toList();
+  }
+
+  /// Lists every [Occurrence] row in chronological order for JSON backup export.
+  Future<List<Occurrence>> listAllOccurrences() async {
+    final rows = await _db.query('occurrences', orderBy: 'fired_at ASC');
+    return rows.map(Occurrence.fromSqlMap).toList();
+  }
+
+  /// Atomically replaces all SQLite scheduling and settings tables from a validated snapshot.
+  Future<void> restoreSnapshot({
+    required List<Reminder> reminders,
+    required List<Occurrence> occurrences,
+    required QuietHoursConfig quietHours,
+    required AppPreferences preferences,
+  }) async {
+    preferences.validate();
+    await _db.transaction((txn) async {
+      await txn.delete('occurrences');
+      await txn.delete('schedule_rules');
+      await txn.delete('reminders');
+      await txn.delete('quiet_hours_config');
+      await txn.delete('app_preferences');
+
+      for (final reminder in reminders) {
+        await txn.insert('reminders', reminder.toSqlMap());
+        final rule = reminder.scheduleRule;
+        if (rule != null) {
+          await txn.insert('schedule_rules', rule.toSqlMap(reminder.id));
+        }
+      }
+      for (final occurrence in occurrences) {
+        await txn.insert('occurrences', occurrence.toSqlMap());
+      }
+      await txn.insert('quiet_hours_config', quietHours.toSqlMap());
+      await txn.insert('app_preferences', preferences.toSqlMap());
+    });
   }
 
   Future<ScheduleRule?> _findRule(String reminderId) async {

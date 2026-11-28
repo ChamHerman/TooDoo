@@ -40,6 +40,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   late DateTime _selectedDateTime;
   late AlertMode _alertMode;
   late bool _sticky;
+  bool _stickyEditedManually = false;
   late bool _nagEnabled;
   bool _countdownUsesHours = false;
 
@@ -65,9 +66,10 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     _nagMinutesController = TextEditingController(
       text: (existing?.followUpNag?.intervalMinutes ?? 15).toString(),
     );
+    final prefs = widget.coordinator.preferences;
     _nagMaxController = TextEditingController(
       text:
-          (existing?.followUpNag?.maxCount ?? FollowUpNagConfig.defaultMaxCount)
+          (existing?.followUpNag?.maxCount ?? prefs.defaultFollowUpNagMaxCount)
               .toString(),
     );
 
@@ -97,8 +99,17 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       text: initialCountdownValue.toString(),
     );
 
-    _alertMode = existing?.alertMode ?? AlertMode.normal;
-    _sticky = existing?.sticky ?? false;
+    _alertMode = existing?.alertMode ?? prefs.defaultAlertMode;
+    _sticky = existing?.sticky ?? prefs.defaultStickyFor(_alertMode);
+  }
+
+  void _selectAlertMode(AlertMode mode) {
+    setState(() {
+      _alertMode = mode;
+      if (widget.existing == null && !_stickyEditedManually) {
+        _sticky = widget.coordinator.preferences.defaultStickyFor(mode);
+      }
+    });
   }
 
   @override
@@ -596,8 +607,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                           selected: _alertMode == AlertMode.normal,
                           activeColor: accent,
                           padding: const EdgeInsets.symmetric(vertical: 10),
-                          onTap: () =>
-                              setState(() => _alertMode = AlertMode.normal),
+                          onTap: () => _selectAlertMode(AlertMode.normal),
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -608,8 +618,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                           selected: _alertMode == AlertMode.alarm,
                           activeColor: TooDooColors.urgencyCoral,
                           padding: const EdgeInsets.symmetric(vertical: 10),
-                          onTap: () =>
-                              setState(() => _alertMode = AlertMode.alarm),
+                          onTap: () => _selectAlertMode(AlertMode.alarm),
                         ),
                       ),
                     ],
@@ -620,7 +629,10 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                     label: 'Sticky after trigger',
                     value: _sticky,
                     activeColor: accent,
-                    onChanged: (value) => setState(() => _sticky = value),
+                    onChanged: (value) => setState(() {
+                      _stickyEditedManually = true;
+                      _sticky = value;
+                    }),
                   ),
                   const SizedBox(height: 8),
                   RetroSwitchCard(

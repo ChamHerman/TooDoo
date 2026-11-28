@@ -109,6 +109,17 @@ class QuietHoursConfig {
     };
   }
 
+  /// Serializes [QuietHoursConfig] for versioned JSON backups.
+  Map<String, Object?> toJsonMap() {
+    return {
+      'enabled': enabled,
+      'startMinutes': startMinutes,
+      'endMinutes': endMinutes,
+      'alarmBehavior': alarmBehavior.storageKey,
+      'normalAndNagBehavior': normalAndNagBehavior.storageKey,
+    };
+  }
+
   factory QuietHoursConfig.fromSqlMap(Map<String, Object?> map) {
     return QuietHoursConfig(
       enabled: (map['enabled']! as int) == 1,

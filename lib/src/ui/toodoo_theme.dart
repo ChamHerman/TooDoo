@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../domain/app_preferences.dart';
+
 /// Low-glare charcoal dark-grey color tokens avoiding pure black and pure white.
 abstract final class TooDooColors {
   static const Color canvas = Color(0xFF131417);
@@ -10,8 +12,13 @@ abstract final class TooDooColors {
   static const Color textMuted = Color(0xFF7E8591);
 
   static const Color amberAccent = Color(0xFFC89452);
+  static const Color sageAccent = Color(0xFF6BA882);
+  static const Color slateAccent = Color(0xFF6E95B8);
   static const Color urgencyCoral = Color(0xFFC46A6A);
 }
+
+/// Maps a persisted [RetroPalette] choice to its low-glare accent [Color].
+Color paletteAccentColor(RetroPalette palette) => Color(palette.accentArgb);
 
 /// Builds the low-glare retro dark theme for TooDoo.
 abstract final class TooDooTheme {

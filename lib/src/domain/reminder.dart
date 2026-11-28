@@ -99,8 +99,8 @@ class OneShotReminderInput {
     required this.title,
     this.notes,
     required this.triggerAt,
-    this.alertMode = AlertMode.normal,
-    this.sticky = false,
+    this.alertMode,
+    this.sticky,
     this.followUpNag,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
   });
@@ -108,8 +108,8 @@ class OneShotReminderInput {
   final String title;
   final String? notes;
   final DateTime triggerAt;
-  final AlertMode alertMode;
-  final bool sticky;
+  final AlertMode? alertMode;
+  final bool? sticky;
   final FollowUpNagConfig? followUpNag;
   final TimezoneAnchor timezoneAnchor;
 }
@@ -120,16 +120,16 @@ class CountdownReminderInput {
     required this.title,
     this.notes,
     required this.offset,
-    this.alertMode = AlertMode.normal,
-    this.sticky = false,
+    this.alertMode,
+    this.sticky,
     this.followUpNag,
   });
 
   final String title;
   final String? notes;
   final Duration offset;
-  final AlertMode alertMode;
-  final bool sticky;
+  final AlertMode? alertMode;
+  final bool? sticky;
   final FollowUpNagConfig? followUpNag;
 }
 
@@ -140,8 +140,8 @@ class RecurringScheduleInput {
     this.notes,
     required this.firstTriggerAt,
     required this.rule,
-    this.alertMode = AlertMode.normal,
-    this.sticky = false,
+    this.alertMode,
+    this.sticky,
     this.followUpNag,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
   });
@@ -150,8 +150,8 @@ class RecurringScheduleInput {
   final String? notes;
   final DateTime firstTriggerAt;
   final ScheduleRule rule;
-  final AlertMode alertMode;
-  final bool sticky;
+  final AlertMode? alertMode;
+  final bool? sticky;
   final FollowUpNagConfig? followUpNag;
   final TimezoneAnchor timezoneAnchor;
 }

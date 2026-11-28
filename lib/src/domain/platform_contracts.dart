@@ -27,6 +27,52 @@ class SystemClock implements Clock {
   DateTime toWallClock(DateTime value) => value.toLocal();
 }
 
+/// Readiness issue detected during an OS Health Check.
+enum HealthCheckIssue {
+  notificationsDenied,
+  exactAlarmsDenied,
+  batteryOptimizationActive,
+}
+
+/// Snapshot of OS permission and power readiness reported by [PlatformBridge].
+class HealthCheckStatus {
+  const HealthCheckStatus({
+    this.notificationsGranted = true,
+    this.exactAlarmsAllowed = true,
+    this.batteryOptimizationExempt = true,
+  });
+
+  const HealthCheckStatus.healthy() : this();
+
+  final bool notificationsGranted;
+  final bool exactAlarmsAllowed;
+  final bool batteryOptimizationExempt;
+
+  /// Ordered list of missing OS readiness gates.
+  List<HealthCheckIssue> get issues => [
+    if (!notificationsGranted) HealthCheckIssue.notificationsDenied,
+    if (!exactAlarmsAllowed) HealthCheckIssue.exactAlarmsDenied,
+    if (!batteryOptimizationExempt) HealthCheckIssue.batteryOptimizationActive,
+  ];
+
+  bool get isHealthy => issues.isEmpty;
+
+  @override
+  bool operator ==(Object other) {
+    return other is HealthCheckStatus &&
+        other.notificationsGranted == notificationsGranted &&
+        other.exactAlarmsAllowed == exactAlarmsAllowed &&
+        other.batteryOptimizationExempt == batteryOptimizationExempt;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    notificationsGranted,
+    exactAlarmsAllowed,
+    batteryOptimizationExempt,
+  );
+}
+
 /// Payload requesting an exact or fallback OS trigger registration.
 class PlatformTriggerRequest {
   const PlatformTriggerRequest({
@@ -34,12 +80,16 @@ class PlatformTriggerRequest {
     required this.triggerAt,
     required this.alertMode,
     required this.sticky,
+    this.chimeId = 'classic_beep',
+    this.vibrationOnly = false,
   });
 
   final String reminderId;
   final DateTime triggerAt;
   final AlertMode alertMode;
   final bool sticky;
+  final String chimeId;
+  final bool vibrationOnly;
 }
 
 /// Notification metadata sent to native OS presentation APIs when Due.
@@ -51,6 +101,9 @@ class DueNotificationPayload {
     required this.sticky,
     this.missedCount = 1,
     this.silent = false,
+    this.maskOnLockScreen = false,
+    this.chimeId = 'classic_beep',
+    this.vibrationOnly = false,
   });
 
   final String reminderId;
@@ -59,9 +112,15 @@ class DueNotificationPayload {
   final bool sticky;
   final int missedCount;
   final bool silent;
+  final bool maskOnLockScreen;
+  final String chimeId;
+  final bool vibrationOnly;
+
+  /// Title rendered on a locked screen respecting privacy masking preference.
+  String get lockScreenTitle => maskOnLockScreen ? '1 Reminder Due' : title;
 }
 
-/// Bridge to native OS alarm and notification APIs.
+/// Bridge to native OS alarm, notification, and readiness APIs.
 abstract interface class PlatformBridge {
   Future<void> scheduleTrigger(PlatformTriggerRequest request);
   Future<void> cancelTrigger(String reminderId);
@@ -71,6 +130,8 @@ abstract interface class PlatformBridge {
   Future<void> cancelNotification(String reminderId);
   Future<void> startAlarmAlert(DueNotificationPayload payload);
   Future<void> stopAlarmAlert(String reminderId);
+  Future<HealthCheckStatus> getHealthCheckStatus();
+  Future<void> openHealthCheckSetting(HealthCheckIssue issue);
 }
 
 /// Default no-op platform bridge used before native Android channels attach.
@@ -100,6 +161,14 @@ class NoopPlatformBridge implements PlatformBridge {
 
   @override
   Future<void> stopAlarmAlert(String reminderId) async {}
+
+  @override
+  Future<HealthCheckStatus> getHealthCheckStatus() async {
+    return const HealthCheckStatus.healthy();
+  }
+
+  @override
+  Future<void> openHealthCheckSetting(HealthCheckIssue issue) async {}
 }
 
 /// Hardware-backed secure storage contract for BYOK credentials.
