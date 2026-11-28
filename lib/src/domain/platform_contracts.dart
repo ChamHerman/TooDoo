@@ -50,6 +50,7 @@ class DueNotificationPayload {
     required this.alertMode,
     required this.sticky,
     this.missedCount = 1,
+    this.silent = false,
   });
 
   final String reminderId;
@@ -57,6 +58,7 @@ class DueNotificationPayload {
   final AlertMode alertMode;
   final bool sticky;
   final int missedCount;
+  final bool silent;
 }
 
 /// Bridge to native OS alarm and notification APIs.
@@ -65,6 +67,7 @@ abstract interface class PlatformBridge {
   Future<void> cancelTrigger(String reminderId);
   Future<void> showNormalNotification(DueNotificationPayload payload);
   Future<void> showStickyNotification(DueNotificationPayload payload);
+  Future<void> sendFollowUpNag(DueNotificationPayload payload);
   Future<void> cancelNotification(String reminderId);
   Future<void> startAlarmAlert(DueNotificationPayload payload);
   Future<void> stopAlarmAlert(String reminderId);
@@ -85,6 +88,9 @@ class NoopPlatformBridge implements PlatformBridge {
 
   @override
   Future<void> showStickyNotification(DueNotificationPayload payload) async {}
+
+  @override
+  Future<void> sendFollowUpNag(DueNotificationPayload payload) async {}
 
   @override
   Future<void> cancelNotification(String reminderId) async {}

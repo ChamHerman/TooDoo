@@ -76,6 +76,8 @@ class OneShotReminderInput {
     required this.triggerAt,
     this.alertMode = AlertMode.normal,
     this.sticky = false,
+    this.followUpNagMinutes,
+    this.followUpNagMaxCount = 10,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
   });
 
@@ -84,6 +86,8 @@ class OneShotReminderInput {
   final DateTime triggerAt;
   final AlertMode alertMode;
   final bool sticky;
+  final int? followUpNagMinutes;
+  final int followUpNagMaxCount;
   final TimezoneAnchor timezoneAnchor;
 }
 
@@ -95,6 +99,8 @@ class CountdownReminderInput {
     required this.offset,
     this.alertMode = AlertMode.normal,
     this.sticky = false,
+    this.followUpNagMinutes,
+    this.followUpNagMaxCount = 10,
   });
 
   final String title;
@@ -102,6 +108,8 @@ class CountdownReminderInput {
   final Duration offset;
   final AlertMode alertMode;
   final bool sticky;
+  final int? followUpNagMinutes;
+  final int followUpNagMaxCount;
 }
 
 /// Input bundle for creating or editing a [Recurring Schedule] [Reminder].
@@ -113,6 +121,8 @@ class RecurringScheduleInput {
     required this.rule,
     this.alertMode = AlertMode.normal,
     this.sticky = false,
+    this.followUpNagMinutes,
+    this.followUpNagMaxCount = 10,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
   });
 
@@ -122,6 +132,8 @@ class RecurringScheduleInput {
   final ScheduleRule rule;
   final AlertMode alertMode;
   final bool sticky;
+  final int? followUpNagMinutes;
+  final int followUpNagMaxCount;
   final TimezoneAnchor timezoneAnchor;
 }
 
@@ -141,6 +153,11 @@ class Reminder {
     this.timezoneAnchor = TimezoneAnchor.wallClock,
     this.utcOffsetMinutes = 0,
     this.missedCount = 0,
+    this.followUpNagMinutes,
+    this.followUpNagMaxCount = 10,
+    this.nagsSentCount = 0,
+    this.nextNagAt,
+    this.alarmRinging = false,
     this.scheduleRule,
     required this.createdAt,
     required this.updatedAt,
@@ -159,6 +176,11 @@ class Reminder {
   final TimezoneAnchor timezoneAnchor;
   final int utcOffsetMinutes;
   final int missedCount;
+  final int? followUpNagMinutes;
+  final int followUpNagMaxCount;
+  final int nagsSentCount;
+  final DateTime? nextNagAt;
+  final bool alarmRinging;
   final ScheduleRule? scheduleRule;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -191,6 +213,13 @@ class Reminder {
     TimezoneAnchor? timezoneAnchor,
     int? utcOffsetMinutes,
     int? missedCount,
+    int? followUpNagMinutes,
+    bool clearFollowUpNagMinutes = false,
+    int? followUpNagMaxCount,
+    int? nagsSentCount,
+    DateTime? nextNagAt,
+    bool clearNextNagAt = false,
+    bool? alarmRinging,
     ScheduleRule? scheduleRule,
     bool clearScheduleRule = false,
     DateTime? updatedAt,
@@ -213,6 +242,13 @@ class Reminder {
       timezoneAnchor: timezoneAnchor ?? this.timezoneAnchor,
       utcOffsetMinutes: utcOffsetMinutes ?? this.utcOffsetMinutes,
       missedCount: missedCount ?? this.missedCount,
+      followUpNagMinutes: clearFollowUpNagMinutes
+          ? null
+          : (followUpNagMinutes ?? this.followUpNagMinutes),
+      followUpNagMaxCount: followUpNagMaxCount ?? this.followUpNagMaxCount,
+      nagsSentCount: nagsSentCount ?? this.nagsSentCount,
+      nextNagAt: clearNextNagAt ? null : (nextNagAt ?? this.nextNagAt),
+      alarmRinging: alarmRinging ?? this.alarmRinging,
       scheduleRule: clearScheduleRule
           ? null
           : (scheduleRule ?? this.scheduleRule),
@@ -237,6 +273,11 @@ class Reminder {
       'timezone_anchor': timezoneAnchor.storageKey,
       'utc_offset_minutes': utcOffsetMinutes,
       'missed_count': missedCount,
+      'follow_up_nag_minutes': followUpNagMinutes,
+      'follow_up_nag_max_count': followUpNagMaxCount,
+      'nags_sent_count': nagsSentCount,
+      'next_nag_at': nextNagAt?.millisecondsSinceEpoch,
+      'alarm_ringing': alarmRinging ? 1 : 0,
       'created_at': createdAt.millisecondsSinceEpoch,
       'updated_at': updatedAt.millisecondsSinceEpoch,
     };
@@ -249,6 +290,7 @@ class Reminder {
   }) {
     final nextOccMillis = map['next_occurrence_at'] as int?;
     final snoozedMillis = map['snoozed_until'] as int?;
+    final nextNagMillis = map['next_nag_at'] as int?;
     final rawAnchor = map['timezone_anchor'] as String?;
     return Reminder(
       id: map['id']! as String,
@@ -272,6 +314,13 @@ class Reminder {
           : TimezoneAnchor.fromStorageKey(rawAnchor),
       utcOffsetMinutes: (map['utc_offset_minutes'] as int?) ?? 0,
       missedCount: (map['missed_count'] as int?) ?? 0,
+      followUpNagMinutes: map['follow_up_nag_minutes'] as int?,
+      followUpNagMaxCount: (map['follow_up_nag_max_count'] as int?) ?? 10,
+      nagsSentCount: (map['nags_sent_count'] as int?) ?? 0,
+      nextNagAt: nextNagMillis == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(nextNagMillis),
+      alarmRinging: ((map['alarm_ringing'] as int?) ?? 0) == 1,
       scheduleRule: scheduleRule,
       createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at']! as int),
       updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at']! as int),

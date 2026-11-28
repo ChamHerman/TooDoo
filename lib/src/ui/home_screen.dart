@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 
 import '../application/reminder_coordinator.dart';
 import '../domain/reminder.dart';
+import 'alarm_queue_card.dart';
 import 'quick_create_sheet.dart';
+import 'quiet_hours_sheet.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
@@ -63,6 +65,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  void _openQuietHours(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => QuietHoursSheet(coordinator: widget.coordinator),
+    );
+  }
+
   Future<void> _promptCustomSnooze(
     BuildContext context,
     Reminder reminder,
@@ -117,6 +128,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           reminder: reminder,
           now: now,
           onTap: () => _openQuickCreate(context, existing: reminder),
+          onStopAlarm: reminder.alarmRinging
+              ? () => widget.coordinator.stopAlarm(reminder.id)
+              : null,
           onComplete: includeDueActions
               ? () => widget.coordinator.completeReminder(reminder.id)
               : null,
@@ -162,13 +176,35 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
             ListenableBuilder(
               listenable: coordinator,
-              builder: (_, _) => Text(
-                formatDateTimeStamp(coordinator.currentTime),
-                style: TooDooTheme.monoNumeric.copyWith(
-                  fontSize: 12,
-                  color: TooDooColors.textMuted,
-                ),
-              ),
+              builder: (context, _) {
+                final accent = Theme.of(context).colorScheme.primary;
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      key: const Key('quiet_hours_button'),
+                      tooltip: 'Quiet Hours',
+                      onPressed: () => _openQuietHours(context),
+                      icon: Icon(
+                        coordinator.quietHours.enabled
+                            ? Icons.bedtime
+                            : Icons.bedtime_outlined,
+                        size: 18,
+                        color: coordinator.quietHours.enabled
+                            ? accent
+                            : TooDooColors.textMuted,
+                      ),
+                    ),
+                    Text(
+                      formatDateTimeStamp(coordinator.currentTime),
+                      style: TooDooTheme.monoNumeric.copyWith(
+                        fontSize: 12,
+                        color: TooDooColors.textMuted,
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
           ],
         ),
@@ -180,12 +216,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       body: ListenableBuilder(
         listenable: coordinator,
         builder: (context, _) {
-          final due = coordinator.dueReminders;
+          final alarmQueue = coordinator.activeAlarmQueue;
+          final showUnifiedQueue = alarmQueue.length >= 2;
+          final queuedIds = showUnifiedQueue
+              ? alarmQueue.map((r) => r.id).toSet()
+              : const <String>{};
+
+          final due = coordinator.dueReminders
+              .where((r) => !queuedIds.contains(r.id))
+              .toList(growable: false);
           final scheduled = coordinator.scheduledReminders;
           final recurring = coordinator.recurringSchedules
               .where((r) => r.state != ReminderState.due)
               .toList(growable: false);
-          if (due.isEmpty && scheduled.isEmpty && recurring.isEmpty) {
+          if (!showUnifiedQueue &&
+              due.isEmpty &&
+              scheduled.isEmpty &&
+              recurring.isEmpty) {
             return Center(
               child: Text(
                 'NO REMINDERS YET',
@@ -203,6 +250,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
             children: [
+              if (showUnifiedQueue) ...[
+                UnifiedAlarmQueueCard(
+                  alarms: alarmQueue,
+                  onCompleteItem: coordinator.completeReminder,
+                  onSnooze15mItem: (id) => coordinator.snoozeReminder(
+                    id,
+                    const Duration(minutes: 15),
+                  ),
+                  onCompleteAll: coordinator.completeAllActiveAlarms,
+                  onSnoozeAll15m: () => coordinator.snoozeAllActiveAlarms(
+                    const Duration(minutes: 15),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
               ..._buildReminderSection(
                 context: context,
                 headerKey: const Key('due_section_header'),
@@ -278,6 +340,7 @@ class _ReminderCard extends StatelessWidget {
     required this.reminder,
     required this.now,
     required this.onTap,
+    this.onStopAlarm,
     this.onComplete,
     this.onSnooze15m,
     this.onSnooze1h,
@@ -287,6 +350,7 @@ class _ReminderCard extends StatelessWidget {
   final Reminder reminder;
   final DateTime now;
   final VoidCallback onTap;
+  final VoidCallback? onStopAlarm;
   final VoidCallback? onComplete;
   final VoidCallback? onSnooze15m;
   final VoidCallback? onSnooze1h;
@@ -351,16 +415,22 @@ class _ReminderCard extends StatelessWidget {
                 ],
               ],
             ),
-            if (rule != null) ...[
+            if (rule != null || reminder.followUpNagMinutes != null) ...[
               const SizedBox(height: 6),
               Wrap(
                 spacing: 6,
                 runSpacing: 6,
                 children: [
-                  _TagBadge(label: rule.formatIntervalBadge(), color: accent),
+                  if (rule != null)
+                    _TagBadge(label: rule.formatIntervalBadge(), color: accent),
                   if (activeHoursLabel != null)
                     _TagBadge(
                       label: activeHoursLabel,
+                      color: TooDooColors.textMuted,
+                    ),
+                  if (reminder.followUpNagMinutes != null)
+                    _TagBadge(
+                      label: 'NAG ${reminder.followUpNagMinutes}M',
                       color: TooDooColors.textMuted,
                     ),
                 ],
@@ -414,6 +484,13 @@ class _ReminderCard extends StatelessWidget {
                     filled: true,
                     onTap: onComplete!,
                   ),
+                  if (onStopAlarm != null)
+                    _ActionPill(
+                      key: Key('stop_alarm_${reminder.id}'),
+                      label: 'Stop',
+                      color: TooDooColors.urgencyCoral,
+                      onTap: onStopAlarm!,
+                    ),
                   _ActionPill(
                     key: Key('snooze_15m_${reminder.id}'),
                     label: '+15m',

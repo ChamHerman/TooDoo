@@ -29,12 +29,15 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   late final TextEditingController _countdownValueController;
   late final TextEditingController _intervalValueController;
   late final TextEditingController _maxOccurrencesController;
+  late final TextEditingController _nagMinutesController;
+  late final TextEditingController _nagMaxController;
   late final RecurringFormDraft _recurringDraft;
 
   late ReminderKind _kind;
   late DateTime _selectedDateTime;
   late AlertMode _alertMode;
   late bool _sticky;
+  late bool _nagEnabled;
   bool _countdownUsesHours = false;
 
   String? _validationError;
@@ -54,6 +57,13 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     );
     _maxOccurrencesController = TextEditingController(
       text: _recurringDraft.maxOccurrencesText,
+    );
+    _nagEnabled = existing?.followUpNagMinutes != null;
+    _nagMinutesController = TextEditingController(
+      text: (existing?.followUpNagMinutes ?? 15).toString(),
+    );
+    _nagMaxController = TextEditingController(
+      text: (existing?.followUpNagMaxCount ?? 10).toString(),
     );
 
     _kind = existing?.kind ?? ReminderKind.oneShotDatetime;
@@ -93,6 +103,8 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     _countdownValueController.dispose();
     _intervalValueController.dispose();
     _maxOccurrencesController.dispose();
+    _nagMinutesController.dispose();
+    _nagMaxController.dispose();
     super.dispose();
   }
 
@@ -234,7 +246,23 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     }
   }
 
+  ({int? nagMinutes, int maxCount}) _parseNagConfig() {
+    if (!_nagEnabled) {
+      return (nagMinutes: null, maxCount: 10);
+    }
+    final minutes = int.tryParse(_nagMinutesController.text.trim());
+    if (minutes == null || minutes < 1) {
+      throw ArgumentError('Follow-Up Nag interval must be at least 1 minute');
+    }
+    final maxCount = int.tryParse(_nagMaxController.text.trim());
+    if (maxCount == null || maxCount < 1) {
+      throw ArgumentError('Follow-Up Nag max count must be at least 1');
+    }
+    return (nagMinutes: minutes, maxCount: maxCount);
+  }
+
   Future<void> _saveCountdown(String title) async {
+    final nag = _parseNagConfig();
     final raw = int.tryParse(_countdownValueController.text.trim());
     if (raw == null || raw < 1) {
       throw ArgumentError(
@@ -253,6 +281,8 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       offset: offset,
       alertMode: _alertMode,
       sticky: _sticky,
+      followUpNagMinutes: nag.nagMinutes,
+      followUpNagMaxCount: nag.maxCount,
     );
     final existing = widget.existing;
     if (existing == null) {
@@ -266,6 +296,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   }
 
   Future<void> _saveRecurring(String title) async {
+    final nag = _parseNagConfig();
     final rule = _recurringDraft.buildValidatedRule();
     final now = widget.coordinator.currentTime;
     final existing = widget.existing;
@@ -287,6 +318,8 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       rule: rule,
       alertMode: _alertMode,
       sticky: _sticky,
+      followUpNagMinutes: nag.nagMinutes,
+      followUpNagMaxCount: nag.maxCount,
       timezoneAnchor: _recurringDraft.timezoneAnchor,
     );
     if (existing == null) {
@@ -300,6 +333,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   }
 
   Future<void> _saveOneShot(String title) async {
+    final nag = _parseNagConfig();
     final now = widget.coordinator.currentTime;
     final existing = widget.existing;
     final allowsPastDue = existing?.state == ReminderState.due;
@@ -313,6 +347,8 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       triggerAt: _selectedDateTime,
       alertMode: _alertMode,
       sticky: _sticky,
+      followUpNagMinutes: nag.nagMinutes,
+      followUpNagMaxCount: nag.maxCount,
       timezoneAnchor: _recurringDraft.timezoneAnchor,
     );
     if (existing == null) {
@@ -607,6 +643,66 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                           activeThumbColor: accent,
                           onChanged: (value) => setState(() => _sticky = value),
                         ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: TooDooColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: TooDooColors.border),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 4,
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'Follow-Up Nag when Due',
+                              style: TextStyle(color: TooDooColors.textPrimary),
+                            ),
+                            Switch(
+                              key: const Key('follow_up_nag_toggle'),
+                              value: _nagEnabled,
+                              activeThumbColor: accent,
+                              onChanged: (v) => setState(() => _nagEnabled = v),
+                            ),
+                          ],
+                        ),
+                        if (_nagEnabled)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: TextField(
+                                    key: const Key('follow_up_nag_minutes_field'),
+                                    controller: _nagMinutesController,
+                                    keyboardType: TextInputType.number,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Every (min)',
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: TextField(
+                                    key: const Key('follow_up_nag_max_field'),
+                                    controller: _nagMaxController,
+                                    keyboardType: TextInputType.number,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Max nags',
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                       ],
                     ),
                   ),

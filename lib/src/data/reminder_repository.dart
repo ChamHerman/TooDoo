@@ -1,9 +1,11 @@
 import 'package:sqflite/sqflite.dart';
 
+import '../domain/quiet_hours.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
 
-/// Local SQLite repository for persisting [Reminder], [ScheduleRule], and [Occurrence] records.
+/// Local SQLite repository for persisting [Reminder], [ScheduleRule],
+/// [Occurrence], and global [QuietHoursConfig] records.
 class SqliteReminderRepository {
   const SqliteReminderRepository(this._db);
 
@@ -112,6 +114,28 @@ class SqliteReminderRepository {
       orderBy: 'fired_at ASC',
     );
     return rows.map(Occurrence.fromSqlMap).toList();
+  }
+
+  /// Loads global [QuietHoursConfig], falling back to defaults when unset.
+  Future<QuietHoursConfig> loadQuietHours() async {
+    final rows = await _db.query(
+      'quiet_hours_config',
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return const QuietHoursConfig();
+    }
+    return QuietHoursConfig.fromSqlMap(rows.first);
+  }
+
+  /// Persists global [QuietHoursConfig].
+  Future<void> saveQuietHours(QuietHoursConfig config) async {
+    await _db.insert(
+      'quiet_hours_config',
+      config.toSqlMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<ScheduleRule?> _findRule(String reminderId) async {

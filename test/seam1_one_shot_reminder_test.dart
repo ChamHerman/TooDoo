@@ -52,6 +52,7 @@ class RecordingPlatformBridge implements PlatformBridge {
   final List<String> canceledTriggerIds = [];
   final List<DueNotificationPayload> shownNormalNotifications = [];
   final List<DueNotificationPayload> shownStickyNotifications = [];
+  final List<DueNotificationPayload> sentFollowUpNags = [];
   final List<String> canceledNotificationIds = [];
   final List<String> startedAlarmIds = [];
   final List<String> stoppedAlarmIds = [];
@@ -74,6 +75,11 @@ class RecordingPlatformBridge implements PlatformBridge {
   @override
   Future<void> showStickyNotification(DueNotificationPayload payload) async {
     shownStickyNotifications.add(payload);
+  }
+
+  @override
+  Future<void> sendFollowUpNag(DueNotificationPayload payload) async {
+    sentFollowUpNags.add(payload);
   }
 
   @override

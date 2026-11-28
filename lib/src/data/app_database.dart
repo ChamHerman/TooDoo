@@ -3,7 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 /// Opens and migrates the app-private TooDoo SQLite database.
 class AppDatabase {
-  static const int currentVersion = 2;
+  static const int currentVersion = 3;
   static const String defaultFileName = 'toodoo.db';
 
   /// Opens the persistent on-device SQLite database.
@@ -49,6 +49,11 @@ class AppDatabase {
         timezone_anchor TEXT NOT NULL DEFAULT 'wall_clock',
         utc_offset_minutes INTEGER NOT NULL DEFAULT 0,
         missed_count INTEGER NOT NULL DEFAULT 0,
+        follow_up_nag_minutes INTEGER,
+        follow_up_nag_max_count INTEGER NOT NULL DEFAULT 10,
+        nags_sent_count INTEGER NOT NULL DEFAULT 0,
+        next_nag_at INTEGER,
+        alarm_ringing INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )
@@ -57,6 +62,7 @@ class AppDatabase {
       'CREATE INDEX idx_reminders_state_scheduled ON reminders (state, scheduled_at)',
     );
     await _createV2Tables(db);
+    await _createV3Tables(db);
   }
 
   static Future<void> _onUpgrade(
@@ -78,6 +84,24 @@ class AppDatabase {
         'ALTER TABLE reminders ADD COLUMN missed_count INTEGER NOT NULL DEFAULT 0',
       );
       await _createV2Tables(db);
+    }
+    if (oldVersion < 3) {
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN follow_up_nag_minutes INTEGER',
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN follow_up_nag_max_count INTEGER NOT NULL DEFAULT 10',
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN nags_sent_count INTEGER NOT NULL DEFAULT 0',
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN next_nag_at INTEGER',
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN alarm_ringing INTEGER NOT NULL DEFAULT 0',
+      );
+      await _createV3Tables(db);
     }
   }
 
@@ -112,5 +136,18 @@ class AppDatabase {
     await db.execute(
       'CREATE INDEX idx_occurrences_reminder ON occurrences (reminder_id, fired_at)',
     );
+  }
+
+  static Future<void> _createV3Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE quiet_hours_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL,
+        start_minutes INTEGER NOT NULL,
+        end_minutes INTEGER NOT NULL,
+        alarm_behavior TEXT NOT NULL,
+        normal_and_nag_behavior TEXT NOT NULL
+      )
+    ''');
   }
 }
