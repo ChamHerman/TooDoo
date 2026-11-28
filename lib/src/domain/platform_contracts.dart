@@ -31,7 +31,7 @@ class SystemClock implements Clock {
 enum HealthCheckIssue {
   notificationsDenied,
   exactAlarmsDenied,
-  batteryOptimizationActive,
+  batteryOptimizationEnabled,
 }
 
 /// Snapshot of OS permission and power readiness reported by [PlatformBridge].
@@ -52,7 +52,7 @@ class HealthCheckStatus {
   List<HealthCheckIssue> get issues => [
     if (!notificationsGranted) HealthCheckIssue.notificationsDenied,
     if (!exactAlarmsAllowed) HealthCheckIssue.exactAlarmsDenied,
-    if (!batteryOptimizationExempt) HealthCheckIssue.batteryOptimizationActive,
+    if (!batteryOptimizationExempt) HealthCheckIssue.batteryOptimizationEnabled,
   ];
 
   bool get isHealthy => issues.isEmpty;

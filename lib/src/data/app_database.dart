@@ -105,18 +105,14 @@ class AppDatabase {
       await db.execute(
         'ALTER TABLE reminders ADD COLUMN nags_sent_count INTEGER NOT NULL DEFAULT 0',
       );
-      await db.execute(
-        'ALTER TABLE reminders ADD COLUMN next_nag_at INTEGER',
-      );
+      await db.execute('ALTER TABLE reminders ADD COLUMN next_nag_at INTEGER');
       await db.execute(
         'ALTER TABLE reminders ADD COLUMN alarm_ringing INTEGER NOT NULL DEFAULT 0',
       );
       await _createV3Tables(db);
     }
     if (oldVersion < 4) {
-      await db.execute(
-        'ALTER TABLE reminders ADD COLUMN deleted_at INTEGER',
-      );
+      await db.execute('ALTER TABLE reminders ADD COLUMN deleted_at INTEGER');
       await db.execute(
         'ALTER TABLE reminders ADD COLUMN pre_delete_state TEXT',
       );

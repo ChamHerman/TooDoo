@@ -69,23 +69,7 @@ class SqliteReminderRepository {
       whereArgs: states.map((s) => s.storageKey).toList(),
       orderBy: 'COALESCE(snoozed_until, scheduled_at) ASC, created_at ASC',
     );
-    if (rows.isEmpty) {
-      return const [];
-    }
-
-    final ruleRows = await _db.query('schedule_rules');
-    final rulesById = <String, ScheduleRule>{
-      for (final row in ruleRows)
-        row['reminder_id']! as String: ScheduleRule.fromSqlMap(row),
-    };
-    return rows
-        .map(
-          (row) => Reminder.fromSqlMap(
-            row,
-            scheduleRule: rulesById[row['id']! as String],
-          ),
-        )
-        .toList();
+    return _hydrateReminders(rows);
   }
 
   /// Persists or updates an [Occurrence] record.
@@ -158,8 +142,16 @@ class SqliteReminderRepository {
   /// Permanently removes a [Reminder] and its related rows from SQLite.
   Future<void> deletePermanently(String id) async {
     await _db.transaction((txn) async {
-      await txn.delete('occurrences', where: 'reminder_id = ?', whereArgs: [id]);
-      await txn.delete('schedule_rules', where: 'reminder_id = ?', whereArgs: [id]);
+      await txn.delete(
+        'occurrences',
+        where: 'reminder_id = ?',
+        whereArgs: [id],
+      );
+      await txn.delete(
+        'schedule_rules',
+        where: 'reminder_id = ?',
+        whereArgs: [id],
+      );
       await txn.delete('reminders', where: 'id = ?', whereArgs: [id]);
     });
   }
@@ -170,7 +162,10 @@ class SqliteReminderRepository {
       'reminders',
       columns: ['id'],
       where: 'state = ? AND deleted_at IS NOT NULL AND deleted_at <= ?',
-      whereArgs: [ReminderState.deleted.storageKey, cutoff.millisecondsSinceEpoch],
+      whereArgs: [
+        ReminderState.deleted.storageKey,
+        cutoff.millisecondsSinceEpoch,
+      ],
     );
     for (final row in rows) {
       await deletePermanently(row['id']! as String);
@@ -202,11 +197,7 @@ class SqliteReminderRepository {
 
   /// Loads global non-secret [AppPreferences], falling back to defaults when unset.
   Future<AppPreferences> loadPreferences() async {
-    final rows = await _db.query(
-      'app_preferences',
-      where: 'id = 1',
-      limit: 1,
-    );
+    final rows = await _db.query('app_preferences', where: 'id = 1', limit: 1);
     if (rows.isEmpty) {
       return const AppPreferences();
     }
@@ -227,6 +218,12 @@ class SqliteReminderRepository {
   /// with its optional [ScheduleRule] for JSON backup export.
   Future<List<Reminder>> listAllReminders() async {
     final rows = await _db.query('reminders', orderBy: 'created_at ASC');
+    return _hydrateReminders(rows);
+  }
+
+  Future<List<Reminder>> _hydrateReminders(
+    List<Map<String, Object?>> rows,
+  ) async {
     if (rows.isEmpty) {
       return const [];
     }

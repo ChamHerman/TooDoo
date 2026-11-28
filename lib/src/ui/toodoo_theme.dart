@@ -11,9 +11,9 @@ abstract final class TooDooColors {
   static const Color textPrimary = Color(0xFFCFD3DA);
   static const Color textMuted = Color(0xFF7E8591);
 
-  static const Color amberAccent = Color(0xFFC89452);
-  static const Color sageAccent = Color(0xFF6BA882);
-  static const Color slateAccent = Color(0xFF6E95B8);
+  static const Color amberAccent = Color(RetroPaletteArgb.mutedAmber);
+  static const Color sageAccent = Color(RetroPaletteArgb.sagePhosphor);
+  static const Color slateAccent = Color(RetroPaletteArgb.slateIce);
   static const Color urgencyCoral = Color(0xFFC46A6A);
 }
 
@@ -59,14 +59,8 @@ abstract final class TooDooTheme {
           fontSize: 15,
           fontWeight: FontWeight.w600,
         ),
-        bodyMedium: TextStyle(
-          color: TooDooColors.textPrimary,
-          fontSize: 14,
-        ),
-        bodySmall: TextStyle(
-          color: TooDooColors.textMuted,
-          fontSize: 12,
-        ),
+        bodyMedium: TextStyle(color: TooDooColors.textPrimary, fontSize: 14),
+        bodySmall: TextStyle(color: TooDooColors.textMuted, fontSize: 12),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,

@@ -113,194 +113,184 @@ class RecordingPlatformBridge implements PlatformBridge {
 void main() {
   sqfliteFfiInit();
 
-  test(
-    'one-shot reminder stays Scheduled with no sticky notification until trigger time, then fires Due with Alarm and persists in SQLite',
-    () async {
-      final db = await AppDatabase.openForTesting(databaseFactoryFfi);
-      addTearDown(db.close);
+  test('one-shot reminder stays Scheduled with no sticky notification until trigger time, then fires Due with Alarm and persists in SQLite', () async {
+    final db = await AppDatabase.openForTesting(databaseFactoryFfi);
+    addTearDown(db.close);
 
-      final clock = FakeClock(DateTime(2026, 11, 29, 9, 0));
-      final bridge = RecordingPlatformBridge();
-      final coordinator = ReminderCoordinator(
-        repository: SqliteReminderRepository(db),
-        clock: clock,
-        platformBridge: bridge,
-      );
-      await coordinator.initialize();
+    final clock = FakeClock(DateTime(2026, 11, 29, 9, 0));
+    final bridge = RecordingPlatformBridge();
+    final coordinator = ReminderCoordinator(
+      repository: SqliteReminderRepository(db),
+      clock: clock,
+      platformBridge: bridge,
+    );
+    await coordinator.initialize();
 
-      final targetTime = DateTime(2026, 11, 30, 15, 0);
-      final created = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'pay tarumt fees',
-          triggerAt: targetTime,
-          alertMode: AlertMode.alarm,
-          sticky: true,
-        ),
-      );
+    final targetTime = DateTime(2026, 11, 30, 15, 0);
+    final created = await coordinator.createOneShotReminder(
+      OneShotReminderInput(
+        title: 'pay tarumt fees',
+        triggerAt: targetTime,
+        alertMode: AlertMode.alarm,
+        sticky: true,
+      ),
+    );
 
-      expect(created.state, ReminderState.scheduled);
-      expect(bridge.scheduledTriggers.map((t) => t.reminderId), [created.id]);
-      expect(bridge.scheduledTriggers.single.triggerAt, targetTime);
-      expect(bridge.shownStickyNotifications, isEmpty);
-      expect(bridge.startedAlarmIds, isEmpty);
+    expect(created.state, ReminderState.scheduled);
+    expect(bridge.scheduledTriggers.map((t) => t.reminderId), [created.id]);
+    expect(bridge.scheduledTriggers.single.triggerAt, targetTime);
+    expect(bridge.shownStickyNotifications, isEmpty);
+    expect(bridge.startedAlarmIds, isEmpty);
 
-      clock.setNow(targetTime);
-      await coordinator.fireDueReminders();
+    clock.setNow(targetTime);
+    await coordinator.fireDueReminders();
 
-      expect(coordinator.dueReminders.map((r) => r.id), [created.id]);
-      expect(coordinator.scheduledReminders, isEmpty);
-      expect(
-        bridge.shownStickyNotifications.map((n) => n.reminderId),
-        [created.id],
-      );
-      expect(bridge.startedAlarmIds, [created.id]);
+    expect(coordinator.dueReminders.map((r) => r.id), [created.id]);
+    expect(coordinator.scheduledReminders, isEmpty);
+    expect(bridge.shownStickyNotifications.map((n) => n.reminderId), [
+      created.id,
+    ]);
+    expect(bridge.startedAlarmIds, [created.id]);
 
-      // Reload from a fresh coordinator backed by the same SQLite database.
-      final reloaded = ReminderCoordinator(
-        repository: SqliteReminderRepository(db),
-        clock: clock,
-        platformBridge: bridge,
-      );
-      await reloaded.initialize();
-      expect(reloaded.dueReminders.single.title, 'pay tarumt fees');
-      expect(reloaded.dueReminders.single.state, ReminderState.due);
-    },
-  );
+    // Reload from a fresh coordinator backed by the same SQLite database.
+    final reloaded = ReminderCoordinator(
+      repository: SqliteReminderRepository(db),
+      clock: clock,
+      platformBridge: bridge,
+    );
+    await reloaded.initialize();
+    expect(reloaded.dueReminders.single.title, 'pay tarumt fees');
+    expect(reloaded.dueReminders.single.state, ReminderState.due);
+  });
 
-  test(
-    'snoozing clears Sticky and Alarm immediately, preserves AlertMode on re-fire, and completing cancels trigger and notification',
-    () async {
-      final db = await AppDatabase.openForTesting(databaseFactoryFfi);
-      addTearDown(db.close);
+  test('snoozing clears Sticky and Alarm immediately, preserves AlertMode on re-fire, and completing cancels trigger and notification', () async {
+    final db = await AppDatabase.openForTesting(databaseFactoryFfi);
+    addTearDown(db.close);
 
-      final clock = FakeClock(DateTime(2026, 11, 30, 14, 50));
-      final bridge = RecordingPlatformBridge();
-      final coordinator = ReminderCoordinator(
-        repository: SqliteReminderRepository(db),
-        clock: clock,
-        platformBridge: bridge,
-      );
-      await coordinator.initialize();
+    final clock = FakeClock(DateTime(2026, 11, 30, 14, 50));
+    final bridge = RecordingPlatformBridge();
+    final coordinator = ReminderCoordinator(
+      repository: SqliteReminderRepository(db),
+      clock: clock,
+      platformBridge: bridge,
+    );
+    await coordinator.initialize();
 
-      final reminder = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'pay tarumt fees',
-          notes: 'student portal',
-          triggerAt: DateTime(2026, 11, 30, 15, 0),
-          alertMode: AlertMode.alarm,
-          sticky: true,
-        ),
-      );
+    final reminder = await coordinator.createOneShotReminder(
+      OneShotReminderInput(
+        title: 'pay tarumt fees',
+        notes: 'student portal',
+        triggerAt: DateTime(2026, 11, 30, 15, 0),
+        alertMode: AlertMode.alarm,
+        sticky: true,
+      ),
+    );
 
-      clock.setNow(DateTime(2026, 11, 30, 15, 0));
-      await coordinator.fireDueReminders();
-      expect(bridge.shownStickyNotifications.length, 1);
-      expect(bridge.startedAlarmIds.length, 1);
+    clock.setNow(DateTime(2026, 11, 30, 15, 0));
+    await coordinator.fireDueReminders();
+    expect(bridge.shownStickyNotifications.length, 1);
+    expect(bridge.startedAlarmIds.length, 1);
 
-      final snoozed = await coordinator.snoozeReminder(
-        reminder.id,
-        const Duration(minutes: 15),
-      );
-      expect(snoozed.state, ReminderState.snoozed);
-      expect(snoozed.snoozedUntil, DateTime(2026, 11, 30, 15, 15));
-      expect(bridge.stoppedAlarmIds, [reminder.id]);
-      expect(bridge.canceledNotificationIds, [reminder.id]);
-      expect(coordinator.dueReminders, isEmpty);
-      expect(coordinator.scheduledReminders.single.state, ReminderState.snoozed);
-      expect(
-        bridge.scheduledTriggers.last.triggerAt,
-        DateTime(2026, 11, 30, 15, 15),
-      );
-      expect(bridge.scheduledTriggers.last.alertMode, AlertMode.alarm);
+    final snoozed = await coordinator.snoozeReminder(
+      reminder.id,
+      const Duration(minutes: 15),
+    );
+    expect(snoozed.state, ReminderState.snoozed);
+    expect(snoozed.snoozedUntil, DateTime(2026, 11, 30, 15, 15));
+    expect(bridge.stoppedAlarmIds, [reminder.id]);
+    expect(bridge.canceledNotificationIds, [reminder.id]);
+    expect(coordinator.dueReminders, isEmpty);
+    expect(coordinator.scheduledReminders.single.state, ReminderState.snoozed);
+    expect(
+      bridge.scheduledTriggers.last.triggerAt,
+      DateTime(2026, 11, 30, 15, 15),
+    );
+    expect(bridge.scheduledTriggers.last.alertMode, AlertMode.alarm);
 
-      // Should not re-fire early at 15:10.
-      clock.setNow(DateTime(2026, 11, 30, 15, 10));
-      await coordinator.fireDueReminders();
-      expect(coordinator.dueReminders, isEmpty);
+    // Should not re-fire early at 15:10.
+    clock.setNow(DateTime(2026, 11, 30, 15, 10));
+    await coordinator.fireDueReminders();
+    expect(coordinator.dueReminders, isEmpty);
 
-      // Re-fires at 15:15 preserving Alarm + Sticky.
-      clock.setNow(DateTime(2026, 11, 30, 15, 15));
-      await coordinator.fireDueReminders();
-      expect(coordinator.dueReminders.single.id, reminder.id);
-      expect(bridge.shownStickyNotifications.length, 2);
-      expect(bridge.startedAlarmIds.length, 2);
+    // Re-fires at 15:15 preserving Alarm + Sticky.
+    clock.setNow(DateTime(2026, 11, 30, 15, 15));
+    await coordinator.fireDueReminders();
+    expect(coordinator.dueReminders.single.id, reminder.id);
+    expect(bridge.shownStickyNotifications.length, 2);
+    expect(bridge.startedAlarmIds.length, 2);
 
-      // Completing cancels trigger, notification, and alarm alert.
-      final completed = await coordinator.completeReminder(reminder.id);
-      expect(completed.state, ReminderState.completed);
-      expect(coordinator.dueReminders, isEmpty);
-      expect(coordinator.scheduledReminders, isEmpty);
-      expect(bridge.canceledTriggerIds, [reminder.id]);
-      expect(bridge.canceledNotificationIds.length, 2);
-      expect(bridge.stoppedAlarmIds.length, 2);
-    },
-  );
+    // Completing cancels trigger, notification, and alarm alert.
+    final completed = await coordinator.completeReminder(reminder.id);
+    expect(completed.state, ReminderState.completed);
+    expect(coordinator.dueReminders, isEmpty);
+    expect(coordinator.scheduledReminders, isEmpty);
+    expect(bridge.canceledTriggerIds, [reminder.id]);
+    expect(bridge.canceledNotificationIds.length, 2);
+    expect(bridge.stoppedAlarmIds.length, 2);
+  });
 
-  test(
-    'editing a Due reminder clears old Sticky/Alarm alerts before applying updated delivery settings, and future edits return to Scheduled',
-    () async {
-      final db = await AppDatabase.openForTesting(databaseFactoryFfi);
-      addTearDown(db.close);
+  test('editing a Due reminder clears old Sticky/Alarm alerts before applying updated delivery settings, and future edits return to Scheduled', () async {
+    final db = await AppDatabase.openForTesting(databaseFactoryFfi);
+    addTearDown(db.close);
 
-      final clock = FakeClock(DateTime(2026, 11, 30, 10, 0));
-      final bridge = RecordingPlatformBridge();
-      final coordinator = ReminderCoordinator(
-        repository: SqliteReminderRepository(db),
-        clock: clock,
-        platformBridge: bridge,
-      );
-      await coordinator.initialize();
+    final clock = FakeClock(DateTime(2026, 11, 30, 10, 0));
+    final bridge = RecordingPlatformBridge();
+    final coordinator = ReminderCoordinator(
+      repository: SqliteReminderRepository(db),
+      clock: clock,
+      platformBridge: bridge,
+    );
+    await coordinator.initialize();
 
-      final reminder = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'check email',
-          triggerAt: DateTime(2026, 11, 30, 10, 5),
-          alertMode: AlertMode.alarm,
-          sticky: true,
-        ),
-      );
+    final reminder = await coordinator.createOneShotReminder(
+      OneShotReminderInput(
+        title: 'check email',
+        triggerAt: DateTime(2026, 11, 30, 10, 5),
+        alertMode: AlertMode.alarm,
+        sticky: true,
+      ),
+    );
 
-      clock.setNow(DateTime(2026, 11, 30, 10, 5));
-      await coordinator.fireDueReminders();
-      expect(bridge.shownStickyNotifications.length, 1);
-      expect(bridge.startedAlarmIds.length, 1);
+    clock.setNow(DateTime(2026, 11, 30, 10, 5));
+    await coordinator.fireDueReminders();
+    expect(bridge.shownStickyNotifications.length, 1);
+    expect(bridge.startedAlarmIds.length, 1);
 
-      // Downgrade Due reminder in-place from Alarm+Sticky to Normal non-sticky.
-      final updatedInPlace = await coordinator.updateOneShotReminder(
-        id: reminder.id,
-        input: OneShotReminderInput(
-          title: 'check email quietly',
-          triggerAt: DateTime(2026, 11, 30, 10, 5),
-          alertMode: AlertMode.normal,
-          sticky: false,
-        ),
-      );
-      expect(updatedInPlace.state, ReminderState.due);
-      expect(bridge.stoppedAlarmIds, [reminder.id]);
-      expect(bridge.canceledNotificationIds, [reminder.id]);
-      expect(bridge.shownNormalNotifications.length, 1);
-      expect(bridge.shownStickyNotifications.length, 1);
+    // Downgrade Due reminder in-place from Alarm+Sticky to Normal non-sticky.
+    final updatedInPlace = await coordinator.updateOneShotReminder(
+      id: reminder.id,
+      input: OneShotReminderInput(
+        title: 'check email quietly',
+        triggerAt: DateTime(2026, 11, 30, 10, 5),
+        alertMode: AlertMode.normal,
+        sticky: false,
+      ),
+    );
+    expect(updatedInPlace.state, ReminderState.due);
+    expect(bridge.stoppedAlarmIds, [reminder.id]);
+    expect(bridge.canceledNotificationIds, [reminder.id]);
+    expect(bridge.shownNormalNotifications.length, 1);
+    expect(bridge.shownStickyNotifications.length, 1);
 
-      final rescheduled = await coordinator.updateOneShotReminder(
-        id: reminder.id,
-        input: OneShotReminderInput(
-          title: 'check email later',
-          notes: 'evening check',
-          triggerAt: DateTime(2026, 11, 30, 18, 0),
-          alertMode: AlertMode.alarm,
-          sticky: true,
-        ),
-      );
+    final rescheduled = await coordinator.updateOneShotReminder(
+      id: reminder.id,
+      input: OneShotReminderInput(
+        title: 'check email later',
+        notes: 'evening check',
+        triggerAt: DateTime(2026, 11, 30, 18, 0),
+        alertMode: AlertMode.alarm,
+        sticky: true,
+      ),
+    );
 
-      expect(rescheduled.state, ReminderState.scheduled);
-      expect(rescheduled.title, 'check email later');
-      expect(bridge.canceledNotificationIds.length, 2);
-      expect(
-        bridge.scheduledTriggers.last.triggerAt,
-        DateTime(2026, 11, 30, 18, 0),
-      );
-      expect(coordinator.dueReminders, isEmpty);
-      expect(coordinator.scheduledReminders.single.id, reminder.id);
-    },
-  );
+    expect(rescheduled.state, ReminderState.scheduled);
+    expect(rescheduled.title, 'check email later');
+    expect(bridge.canceledNotificationIds.length, 2);
+    expect(
+      bridge.scheduledTriggers.last.triggerAt,
+      DateTime(2026, 11, 30, 18, 0),
+    );
+    expect(coordinator.dueReminders, isEmpty);
+    expect(coordinator.scheduledReminders.single.id, reminder.id);
+  });
 }

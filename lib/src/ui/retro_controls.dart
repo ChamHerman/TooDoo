@@ -90,6 +90,9 @@ class RetroTogglePill extends StatelessWidget {
         ),
         child: Text(
           label,
+          textAlign: TextAlign.center,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
           style: TooDooTheme.monoNumeric.copyWith(
             fontSize: fontSize,
             fontWeight: FontWeight.w600,
@@ -134,10 +137,13 @@ class RetroSwitchCard extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                label,
-                style: const TextStyle(color: TooDooColors.textPrimary),
+              Expanded(
+                child: Text(
+                  label,
+                  style: const TextStyle(color: TooDooColors.textPrimary),
+                ),
               ),
+              const SizedBox(width: 8),
               Switch(
                 key: switchKey,
                 value: value,

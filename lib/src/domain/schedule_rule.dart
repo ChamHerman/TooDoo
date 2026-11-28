@@ -247,6 +247,21 @@ abstract final class ScheduleCalculator {
     if (rule.intervalValue < 1) {
       throw ArgumentError('Interval value must be at least 1');
     }
+    if (rule.issuedOccurrences < 0) {
+      throw ArgumentError('Issued occurrences cannot be negative');
+    }
+    final hasStart = rule.activeHoursStartMinutes != null;
+    final hasEnd = rule.activeHoursEndMinutes != null;
+    if (hasStart != hasEnd) {
+      throw ArgumentError('Active Hours start and end must both be set');
+    }
+    if (hasStart && hasEnd) {
+      final start = rule.activeHoursStartMinutes!;
+      final end = rule.activeHoursEndMinutes!;
+      if (start < 0 || start >= 24 * 60 || end < 0 || end >= 24 * 60) {
+        throw ArgumentError('Active Hours minutes must be within [0, 1439]');
+      }
+    }
     if (rule.weekdaysMask != null &&
         (rule.weekdaysMask! & WeekdayMask.all) == 0) {
       throw ArgumentError('At least one weekday must be enabled');
@@ -287,11 +302,7 @@ abstract final class ScheduleCalculator {
     return aligned;
   }
 
-  static DateTime _stepInterval(
-    DateTime base,
-    int value,
-    IntervalUnit unit,
-  ) {
+  static DateTime _stepInterval(DateTime base, int value, IntervalUnit unit) {
     switch (unit) {
       case IntervalUnit.minutes:
         return base.add(Duration(minutes: value));
@@ -344,7 +355,8 @@ abstract final class ScheduleCalculator {
     for (var guard = 0; guard < 3660; guard++) {
       if (!WeekdayMask.allowsWeekday(rule.weekdaysMask, current.weekday)) {
         final preservedMinute =
-            rule.activeHoursStartMinutes ?? (current.hour * 60 + current.minute);
+            rule.activeHoursStartMinutes ??
+            (current.hour * 60 + current.minute);
         current = _dateAtMinuteOfDay(current, preservedMinute, dayOffset: 1);
         continue;
       }

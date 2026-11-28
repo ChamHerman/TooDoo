@@ -65,10 +65,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => QuickCreateSheet(
-        coordinator: widget.coordinator,
-        existing: existing,
-      ),
+      builder: (_) =>
+          QuickCreateSheet(coordinator: widget.coordinator, existing: existing),
     );
     if (!context.mounted || existing == null || result == null) {
       return;

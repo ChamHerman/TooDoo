@@ -16,7 +16,7 @@ class HealthCheckBanner extends StatelessWidget {
   final ValueChanged<HealthCheckIssue> onOpenIssue;
 
   static const Map<HealthCheckIssue, ({String message, String actionLabel})>
-      _issueMeta = {
+  _issueMeta = {
     HealthCheckIssue.notificationsDenied: (
       message: 'Notifications are disabled',
       actionLabel: 'Enable',
@@ -25,7 +25,7 @@ class HealthCheckBanner extends StatelessWidget {
       message: 'Exact alarms are not permitted',
       actionLabel: 'Allow',
     ),
-    HealthCheckIssue.batteryOptimizationActive: (
+    HealthCheckIssue.batteryOptimizationEnabled: (
       message: 'Battery optimization may delay alerts',
       actionLabel: 'Exempt',
     ),
@@ -63,10 +63,10 @@ class HealthCheckBanner extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           for (final issue in status.issues)
             Padding(
-              padding: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.only(top: 2),
               child: Row(
                 children: [
                   Expanded(
@@ -83,12 +83,11 @@ class HealthCheckBanner extends StatelessWidget {
                     onPressed: () => onOpenIssue(issue),
                     style: TextButton.styleFrom(
                       foregroundColor: accent,
+                      minimumSize: const Size(48, 44),
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
+                        horizontal: 12,
+                        vertical: 8,
                       ),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
                     child: Text(_issueMeta[issue]!.actionLabel),
                   ),

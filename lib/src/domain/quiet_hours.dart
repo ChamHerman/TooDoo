@@ -9,12 +9,8 @@ enum QuietAlarmBehavior {
 
   final String storageKey;
 
-  static QuietAlarmBehavior fromStorageKey(String raw) => enumByStorageKey(
-    values,
-    (v) => v.storageKey,
-    raw,
-    'QuietAlarmBehavior',
-  );
+  static QuietAlarmBehavior fromStorageKey(String raw) =>
+      enumByStorageKey(values, (v) => v.storageKey, raw, 'QuietAlarmBehavior');
 }
 
 /// How [Normal] reminders and [Follow-Up Nag]s behave inside active [Quiet Hours].
@@ -78,7 +74,13 @@ class QuietHoursConfig {
 
   DateTime _buildAt(DateTime base, int dayOffset, int hour, int minute) {
     return base.isUtc
-        ? DateTime.utc(base.year, base.month, base.day + dayOffset, hour, minute)
+        ? DateTime.utc(
+            base.year,
+            base.month,
+            base.day + dayOffset,
+            hour,
+            minute,
+          )
         : DateTime(base.year, base.month, base.day + dayOffset, hour, minute);
   }
 

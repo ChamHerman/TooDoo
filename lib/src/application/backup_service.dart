@@ -73,18 +73,7 @@ class BackupService {
 
   /// Parses and validates [rawJson] completely before touching SQLite.
   BackupSnapshot decodeAndValidate(String rawJson) {
-    final dynamic decoded;
-    try {
-      decoded = jsonDecode(rawJson);
-    } on FormatException catch (err) {
-      throw BackupValidationException('Invalid JSON syntax: ${err.message}');
-    }
-    if (decoded is! Map<String, dynamic>) {
-      throw const BackupValidationException(
-        'Backup root must be a JSON object',
-      );
-    }
-
+    final decoded = _parseRootObject(rawJson);
     final schemaVersion = _requireInt(decoded, 'schemaVersion');
     if (schemaVersion != currentSchemaVersion) {
       throw BackupValidationException(
@@ -94,67 +83,17 @@ class BackupService {
     }
 
     final exportedAtMillis = _requireInt(decoded, 'exportedAt');
-    final remindersRaw = _requireObjectList(decoded, 'reminders');
     final rulesRaw = _requireObjectList(decoded, 'scheduleRules');
+    final remindersRaw = _requireObjectList(decoded, 'reminders');
     final occurrencesRaw = _requireObjectList(decoded, 'occurrences');
     final quietHoursRaw = _requireObject(decoded, 'quietHours');
     final preferencesRaw = _requireObject(decoded, 'preferences');
 
     try {
-      final rulesByReminderId = <String, ScheduleRule>{};
-      for (final ruleMap in rulesRaw) {
-        final reminderId = _requireString(ruleMap, 'reminder_id');
-        if (rulesByReminderId.containsKey(reminderId)) {
-          throw BackupValidationException(
-            'Duplicate scheduleRule for reminder_id: $reminderId',
-          );
-        }
-        final rule = ScheduleRule.fromSqlMap(ruleMap);
-        ScheduleCalculator.validateRule(rule);
-        rulesByReminderId[reminderId] = rule;
-      }
-
-      final reminders = <Reminder>[];
-      final reminderIds = <String>{};
-      for (final reminderMap in remindersRaw) {
-        final id = _requireString(reminderMap, 'id');
-        if (!reminderIds.add(id)) {
-          throw BackupValidationException('Duplicate reminder id: $id');
-        }
-        final rule = rulesByReminderId[id];
-        final reminder = Reminder.fromSqlMap(reminderMap, scheduleRule: rule);
-        if (reminder.kind == ReminderKind.recurring && rule == null) {
-          throw BackupValidationException(
-            'Recurring reminder $id is missing its scheduleRule',
-          );
-        }
-        reminder.followUpNag?.validate();
-        reminders.add(reminder);
-      }
-
-      for (final ruleReminderId in rulesByReminderId.keys) {
-        if (!reminderIds.contains(ruleReminderId)) {
-          throw BackupValidationException(
-            'Orphan scheduleRule references unknown reminder_id: $ruleReminderId',
-          );
-        }
-      }
-
-      final occurrences = <Occurrence>[];
-      final occurrenceIds = <String>{};
-      for (final occMap in occurrencesRaw) {
-        final occ = Occurrence.fromSqlMap(occMap);
-        if (!occurrenceIds.add(occ.id)) {
-          throw BackupValidationException('Duplicate occurrence id: ${occ.id}');
-        }
-        if (!reminderIds.contains(occ.reminderId)) {
-          throw BackupValidationException(
-            'Orphan occurrence references unknown reminder_id: ${occ.reminderId}',
-          );
-        }
-        occurrences.add(occ);
-      }
-
+      final rulesByReminderId = _decodeRules(rulesRaw);
+      final reminders = _decodeReminders(remindersRaw, rulesByReminderId);
+      final reminderIds = {for (final r in reminders) r.id};
+      final occurrences = _decodeOccurrences(occurrencesRaw, reminderIds);
       final quietHours = _decodeQuietHours(quietHoursRaw);
       final preferences = _decodePreferences(preferencesRaw);
 
@@ -171,6 +110,128 @@ class BackupService {
     } on Object catch (err) {
       throw BackupValidationException('Malformed backup record: $err');
     }
+  }
+
+  Map<String, Object?> _parseRootObject(String rawJson) {
+    final dynamic decoded;
+    try {
+      decoded = jsonDecode(rawJson);
+    } on FormatException catch (err) {
+      throw BackupValidationException('Invalid JSON syntax: ${err.message}');
+    }
+    if (decoded is! Map<String, dynamic>) {
+      throw const BackupValidationException(
+        'Backup root must be a JSON object',
+      );
+    }
+    return decoded.cast<String, Object?>();
+  }
+
+  Map<String, ScheduleRule> _decodeRules(List<Map<String, Object?>> rawRules) {
+    final rulesByReminderId = <String, ScheduleRule>{};
+    for (final ruleMap in rawRules) {
+      final reminderId = _requireString(ruleMap, 'reminder_id');
+      if (rulesByReminderId.containsKey(reminderId)) {
+        throw BackupValidationException(
+          'Duplicate scheduleRule for reminder_id: $reminderId',
+        );
+      }
+      final rule = ScheduleRule.fromSqlMap(ruleMap);
+      ScheduleCalculator.validateRule(rule);
+      rulesByReminderId[reminderId] = rule;
+    }
+    return rulesByReminderId;
+  }
+
+  List<Reminder> _decodeReminders(
+    List<Map<String, Object?>> rawReminders,
+    Map<String, ScheduleRule> rulesByReminderId,
+  ) {
+    final reminders = <Reminder>[];
+    final reminderIds = <String>{};
+
+    for (final reminderMap in rawReminders) {
+      final id = _requireString(reminderMap, 'id');
+      if (!reminderIds.add(id)) {
+        throw BackupValidationException('Duplicate reminder id: $id');
+      }
+      final rule = rulesByReminderId[id];
+      final reminder = Reminder.fromSqlMap(reminderMap, scheduleRule: rule);
+      _validateReminderInvariants(reminder);
+      reminders.add(reminder);
+    }
+
+    for (final ruleReminderId in rulesByReminderId.keys) {
+      if (!reminderIds.contains(ruleReminderId)) {
+        throw BackupValidationException(
+          'Orphan scheduleRule references unknown reminder_id: $ruleReminderId',
+        );
+      }
+    }
+    return reminders;
+  }
+
+  void _validateReminderInvariants(Reminder reminder) {
+    if (reminder.title.trim().isEmpty) {
+      throw BackupValidationException(
+        'Reminder ${reminder.id} title must not be blank',
+      );
+    }
+    if (reminder.kind == ReminderKind.recurring &&
+        reminder.scheduleRule == null) {
+      throw BackupValidationException(
+        'Recurring reminder ${reminder.id} is missing its scheduleRule',
+      );
+    }
+    if (reminder.kind != ReminderKind.recurring &&
+        reminder.scheduleRule != null) {
+      throw BackupValidationException(
+        'Non-recurring reminder ${reminder.id} cannot attach a scheduleRule',
+      );
+    }
+    if (reminder.state == ReminderState.snoozed &&
+        reminder.snoozedUntil == null) {
+      throw BackupValidationException(
+        'Snoozed reminder ${reminder.id} must specify snoozed_until',
+      );
+    }
+    if (reminder.state == ReminderState.deleted && reminder.deletedAt == null) {
+      throw BackupValidationException(
+        'Deleted reminder ${reminder.id} must specify deleted_at',
+      );
+    }
+    if (reminder.missedCount < 0 || reminder.nagsSentCount < 0) {
+      throw BackupValidationException(
+        'Reminder ${reminder.id} counters cannot be negative',
+      );
+    }
+    reminder.followUpNag?.validate();
+  }
+
+  List<Occurrence> _decodeOccurrences(
+    List<Map<String, Object?>> rawOccurrences,
+    Set<String> reminderIds,
+  ) {
+    final occurrences = <Occurrence>[];
+    final occurrenceIds = <String>{};
+    for (final occMap in rawOccurrences) {
+      final occ = Occurrence.fromSqlMap(occMap);
+      if (occ.id.trim().isEmpty) {
+        throw const BackupValidationException(
+          'Occurrence id must not be blank',
+        );
+      }
+      if (!occurrenceIds.add(occ.id)) {
+        throw BackupValidationException('Duplicate occurrence id: ${occ.id}');
+      }
+      if (!reminderIds.contains(occ.reminderId)) {
+        throw BackupValidationException(
+          'Orphan occurrence references unknown reminder_id: ${occ.reminderId}',
+        );
+      }
+      occurrences.add(occ);
+    }
+    return occurrences;
   }
 
   QuietHoursConfig _decodeQuietHours(Map<String, Object?> map) {
@@ -226,7 +287,7 @@ class BackupService {
 
   static String _requireString(Map<String, Object?> map, String key) {
     final value = map[key];
-    if (value is! String || value.isEmpty) {
+    if (value is! String || value.trim().isEmpty) {
       throw BackupValidationException('Expected non-empty string "$key"');
     }
     return value;

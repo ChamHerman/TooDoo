@@ -13,11 +13,7 @@ enum QuickSheetResult { saved, archived, deleted }
 
 /// Bottom sheet for creating or editing Datetime, Countdown, or Recurring items.
 class QuickCreateSheet extends StatefulWidget {
-  const QuickCreateSheet({
-    super.key,
-    required this.coordinator,
-    this.existing,
-  });
+  const QuickCreateSheet({super.key, required this.coordinator, this.existing});
 
   final ReminderCoordinator coordinator;
   final Reminder? existing;
@@ -309,8 +305,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     final rule = _recurringDraft.buildValidatedRule();
     final now = widget.coordinator.currentTime;
     final existing = widget.existing;
-    final firstTrigger =
-        existing == null && !_selectedDateTime.isAfter(now)
+    final firstTrigger = existing == null && !_selectedDateTime.isAfter(now)
         ? ScheduleCalculator.computeNextTrigger(
                 anchorTime: now,
                 rule: rule,
@@ -698,9 +693,9 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                     key: const Key('edit_archive_button'),
                     onPressed: _saving
                         ? null
-                        : () => Navigator.of(
-                            context,
-                          ).pop(QuickSheetResult.archived),
+                        : () =>
+                              Navigator.of(context)
+                                  .pop(QuickSheetResult.archived),
                     style: OutlinedButton.styleFrom(
                       side: const BorderSide(color: TooDooColors.border),
                       foregroundColor: TooDooColors.textMuted,
@@ -714,9 +709,9 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                     key: const Key('edit_delete_button'),
                     onPressed: _saving
                         ? null
-                        : () => Navigator.of(
-                            context,
-                          ).pop(QuickSheetResult.deleted),
+                        : () =>
+                              Navigator.of(context)
+                                  .pop(QuickSheetResult.deleted),
                     style: OutlinedButton.styleFrom(
                       side: const BorderSide(color: TooDooColors.urgencyCoral),
                       foregroundColor: TooDooColors.urgencyCoral,

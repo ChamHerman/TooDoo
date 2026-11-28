@@ -1,10 +1,17 @@
 import 'reminder.dart';
 
+/// Shared ARGB hex constants for low-glare retro accent palettes.
+abstract final class RetroPaletteArgb {
+  static const int mutedAmber = 0xFFC89452;
+  static const int sagePhosphor = 0xFF6BA882;
+  static const int slateIce = 0xFF6E95B8;
+}
+
 /// Built-in low-glare retro accent palettes matching TooDoo's charcoal theme.
 enum RetroPalette {
-  mutedAmber('muted_amber', 'Muted Amber', 0xFFC89452),
-  sagePhosphor('sage_phosphor', 'Sage Phosphor', 0xFF6BA882),
-  slateIce('slate_ice', 'Slate Ice', 0xFF6E95B8);
+  mutedAmber('muted_amber', 'Muted Amber', RetroPaletteArgb.mutedAmber),
+  sagePhosphor('sage_phosphor', 'Sage Phosphor', RetroPaletteArgb.sagePhosphor),
+  slateIce('slate_ice', 'Slate Ice', RetroPaletteArgb.slateIce);
 
   const RetroPalette(this.storageKey, this.label, this.accentArgb);
 
@@ -16,7 +23,7 @@ enum RetroPalette {
       enumByStorageKey(values, (v) => v.storageKey, raw, 'RetroPalette');
 }
 
-/// Built-in low-glare digital chime options for triggered Reminders.
+/// Built-in low-glare digital chime options for Due Reminders.
 enum BuiltInChime {
   classicBeep('classic_beep', 'Classic Beep'),
   softPulse('soft_pulse', 'Soft Pulse'),
@@ -64,9 +71,7 @@ class AppPreferences {
   /// Validates numeric preference invariants before saving.
   void validate() {
     if (defaultFollowUpNagMaxCount < 1) {
-      throw ArgumentError(
-        'Default Follow-Up Nag max count must be at least 1',
-      );
+      throw ArgumentError('Default Follow-Up Nag max count must be at least 1');
     }
   }
 
@@ -94,6 +99,31 @@ class AppPreferences {
       maskLockScreen: maskLockScreen ?? this.maskLockScreen,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    return other is AppPreferences &&
+        other.palette == palette &&
+        other.defaultAlertMode == defaultAlertMode &&
+        other.defaultStickyForNormal == defaultStickyForNormal &&
+        other.defaultStickyForAlarm == defaultStickyForAlarm &&
+        other.defaultFollowUpNagMaxCount == defaultFollowUpNagMaxCount &&
+        other.selectedChime == selectedChime &&
+        other.vibrationOnly == vibrationOnly &&
+        other.maskLockScreen == maskLockScreen;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    palette,
+    defaultAlertMode,
+    defaultStickyForNormal,
+    defaultStickyForAlarm,
+    defaultFollowUpNagMaxCount,
+    selectedChime,
+    vibrationOnly,
+    maskLockScreen,
+  );
 
   Map<String, Object?> toSqlMap() {
     return {

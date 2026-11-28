@@ -22,6 +22,7 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _nagMaxController;
+  String? _nagMaxError;
   String? _exportedJson;
 
   @override
@@ -42,9 +43,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _patchPrefs(
     AppPreferences Function(AppPreferences current) transform,
   ) async {
+    if (_exportedJson != null) {
+      setState(() => _exportedJson = null);
+    }
     await widget.coordinator.updatePreferences(
       transform(widget.coordinator.preferences),
     );
+  }
+
+  void _handleNagMaxChanged(String raw) {
+    final parsed = int.tryParse(raw.trim());
+    if (parsed == null || parsed < 1) {
+      setState(() => _nagMaxError = 'Enter an integer of 1 or more');
+      return;
+    }
+    if (_nagMaxError != null) {
+      setState(() => _nagMaxError = null);
+    }
+    _patchPrefs((p) => p.copyWith(defaultFollowUpNagMaxCount: parsed));
   }
 
   Future<void> _generateExport() async {
@@ -53,6 +69,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     setState(() => _exportedJson = jsonText);
+  }
+
+  Future<void> _copyExport() async {
+    final jsonText = _exportedJson;
+    if (jsonText == null) {
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: jsonText));
+    if (!mounted) {
+      return;
+    }
+    showRetroSnackBar(context, 'Backup JSON copied');
   }
 
   Future<void> _openImportDialog() async {
@@ -66,7 +94,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           .preferences
           .defaultFollowUpNagMaxCount
           .toString();
-      setState(() {});
+      setState(() {
+        _nagMaxError = null;
+        _exportedJson = null;
+      });
       showRetroSnackBar(context, 'Backup restored cleanly');
     }
   }
@@ -113,289 +144,394 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-              if (!health.isHealthy) ...[
-                HealthCheckBanner(
-                  status: health,
-                  onOpenIssue: coordinator.openHealthCheckSetting,
+                if (!health.isHealthy) ...[
+                  HealthCheckBanner(
+                    status: health,
+                    onOpenIssue: coordinator.openHealthCheckSetting,
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                _PaletteSection(
+                  prefs: prefs,
+                  accent: accent,
+                  onSelectPalette: (palette) =>
+                      _patchPrefs((p) => p.copyWith(palette: palette)),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 18),
+                _DefaultsSection(
+                  prefs: prefs,
+                  accent: accent,
+                  nagMaxController: _nagMaxController,
+                  nagMaxError: _nagMaxError,
+                  onSelectAlertMode: (mode) =>
+                      _patchPrefs((p) => p.copyWith(defaultAlertMode: mode)),
+                  onToggleNormalSticky: (value) => _patchPrefs(
+                    (p) => p.copyWith(defaultStickyForNormal: value),
+                  ),
+                  onToggleAlarmSticky: (value) => _patchPrefs(
+                    (p) => p.copyWith(defaultStickyForAlarm: value),
+                  ),
+                  onNagMaxChanged: _handleNagMaxChanged,
+                ),
+                const SizedBox(height: 18),
+                _AudioPrivacySection(
+                  prefs: prefs,
+                  accent: accent,
+                  quietHoursEnabled: coordinator.quietHours.enabled,
+                  onSelectChime: (chime) =>
+                      _patchPrefs((p) => p.copyWith(selectedChime: chime)),
+                  onToggleVibrationOnly: (value) =>
+                      _patchPrefs((p) => p.copyWith(vibrationOnly: value)),
+                  onToggleMaskLockScreen: (value) =>
+                      _patchPrefs((p) => p.copyWith(maskLockScreen: value)),
+                  onOpenQuietHours: _openQuietHours,
+                ),
+                const SizedBox(height: 18),
+                _BackupSection(
+                  accent: accent,
+                  exportedJson: _exportedJson,
+                  onExport: _generateExport,
+                  onImport: _openImportDialog,
+                  onCopy: _copyExport,
+                ),
               ],
-              _SectionTitle('RETRO PALETTE', accent: accent),
-              const SizedBox(height: 8),
-              RetroSurfaceCard(
-                child: Row(
-                  children: [
-                    for (var i = 0; i < RetroPalette.values.length; i++) ...[
-                      if (i > 0) const SizedBox(width: 8),
-                      Expanded(
-                        child: RetroTogglePill(
-                          key: Key('palette_${RetroPalette.values[i].storageKey}'),
-                          label: RetroPalette.values[i].label,
-                          selected: prefs.palette == RetroPalette.values[i],
-                          activeColor: Color(
-                            RetroPalette.values[i].accentArgb,
-                          ),
-                          onTap: () => _patchPrefs(
-                            (p) => p.copyWith(palette: RetroPalette.values[i]),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _PaletteSection extends StatelessWidget {
+  const _PaletteSection({
+    required this.prefs,
+    required this.accent,
+    required this.onSelectPalette,
+  });
+
+  final AppPreferences prefs;
+  final Color accent;
+  final ValueChanged<RetroPalette> onSelectPalette;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SectionTitle('RETRO PALETTE', accent: accent),
+        const SizedBox(height: 8),
+        RetroSurfaceCard(
+          child: Row(
+            children: [
+              for (var i = 0; i < RetroPalette.values.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8),
+                Expanded(
+                  child: RetroTogglePill(
+                    key: Key('palette_${RetroPalette.values[i].storageKey}'),
+                    label: RetroPalette.values[i].label,
+                    selected: prefs.palette == RetroPalette.values[i],
+                    activeColor: Color(RetroPalette.values[i].accentArgb),
+                    onTap: () => onSelectPalette(RetroPalette.values[i]),
+                  ),
                 ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DefaultsSection extends StatelessWidget {
+  const _DefaultsSection({
+    required this.prefs,
+    required this.accent,
+    required this.nagMaxController,
+    required this.nagMaxError,
+    required this.onSelectAlertMode,
+    required this.onToggleNormalSticky,
+    required this.onToggleAlarmSticky,
+    required this.onNagMaxChanged,
+  });
+
+  final AppPreferences prefs;
+  final Color accent;
+  final TextEditingController nagMaxController;
+  final String? nagMaxError;
+  final ValueChanged<AlertMode> onSelectAlertMode;
+  final ValueChanged<bool> onToggleNormalSticky;
+  final ValueChanged<bool> onToggleAlarmSticky;
+  final ValueChanged<String> onNagMaxChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SectionTitle('NEW REMINDER DEFAULTS', accent: accent),
+        const SizedBox(height: 8),
+        RetroSurfaceCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: RetroTogglePill(
+                      key: const Key('default_alert_normal'),
+                      label: 'Default: Normal',
+                      selected: prefs.defaultAlertMode == AlertMode.normal,
+                      activeColor: accent,
+                      onTap: () => onSelectAlertMode(AlertMode.normal),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: RetroTogglePill(
+                      key: const Key('default_alert_alarm'),
+                      label: 'Default: Alarm',
+                      selected: prefs.defaultAlertMode == AlertMode.alarm,
+                      activeColor: TooDooColors.urgencyCoral,
+                      onTap: () => onSelectAlertMode(AlertMode.alarm),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 18),
-              _SectionTitle('NEW REMINDER DEFAULTS', accent: accent),
               const SizedBox(height: 8),
-              RetroSurfaceCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: RetroTogglePill(
-                            key: const Key('default_alert_normal'),
-                            label: 'Default: Normal',
-                            selected:
-                                prefs.defaultAlertMode == AlertMode.normal,
-                            activeColor: accent,
-                            onTap: () => _patchPrefs(
-                              (p) => p.copyWith(
-                                defaultAlertMode: AlertMode.normal,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: RetroTogglePill(
-                            key: const Key('default_alert_alarm'),
-                            label: 'Default: Alarm',
-                            selected: prefs.defaultAlertMode == AlertMode.alarm,
-                            activeColor: TooDooColors.urgencyCoral,
-                            onTap: () => _patchPrefs(
-                              (p) => p.copyWith(
-                                defaultAlertMode: AlertMode.alarm,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    RetroSwitchCard(
-                      switchKey: const Key('default_sticky_normal_switch'),
-                      label: 'Sticky default (Normal)',
-                      value: prefs.defaultStickyForNormal,
-                      activeColor: accent,
-                      onChanged: (value) => _patchPrefs(
-                        (p) => p.copyWith(defaultStickyForNormal: value),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    RetroSwitchCard(
-                      switchKey: const Key('default_sticky_alarm_switch'),
-                      label: 'Sticky default (Alarm)',
-                      value: prefs.defaultStickyForAlarm,
-                      activeColor: accent,
-                      onChanged: (value) => _patchPrefs(
-                        (p) => p.copyWith(defaultStickyForAlarm: value),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      key: const Key('default_nag_max_field'),
-                      controller: _nagMaxController,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: 'Default Follow-Up Nag max count',
-                      ),
-                      onChanged: (raw) {
-                        final parsed = int.tryParse(raw.trim());
-                        if (parsed != null && parsed >= 1) {
-                          _patchPrefs(
-                            (p) =>
-                                p.copyWith(defaultFollowUpNagMaxCount: parsed),
-                          );
-                        }
-                      },
-                    ),
-                  ],
+              RetroSwitchCard(
+                switchKey: const Key('default_sticky_normal_switch'),
+                label: 'Sticky default (Normal)',
+                value: prefs.defaultStickyForNormal,
+                activeColor: accent,
+                onChanged: onToggleNormalSticky,
+              ),
+              const SizedBox(height: 8),
+              RetroSwitchCard(
+                switchKey: const Key('default_sticky_alarm_switch'),
+                label: 'Sticky default (Alarm)',
+                value: prefs.defaultStickyForAlarm,
+                activeColor: accent,
+                onChanged: onToggleAlarmSticky,
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                key: const Key('default_nag_max_field'),
+                controller: nagMaxController,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                  labelText: 'Default Follow-Up Nag max count',
+                  errorText: nagMaxError,
                 ),
+                onChanged: onNagMaxChanged,
               ),
-              const SizedBox(height: 18),
-              _SectionTitle('AUDIO, PRIVACY & QUIET HOURS', accent: accent),
-              const SizedBox(height: 8),
-              RetroSurfaceCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final chime in BuiltInChime.values)
-                          RetroTogglePill(
-                            key: Key('chime_${chime.storageKey}'),
-                            label: chime.label,
-                            selected: prefs.selectedChime == chime,
-                            activeColor: accent,
-                            onTap: () => _patchPrefs(
-                              (p) => p.copyWith(selectedChime: chime),
-                            ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    RetroSwitchCard(
-                      switchKey: const Key('vibration_only_switch'),
-                      label: 'Vibration only',
-                      value: prefs.vibrationOnly,
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _AudioPrivacySection extends StatelessWidget {
+  const _AudioPrivacySection({
+    required this.prefs,
+    required this.accent,
+    required this.quietHoursEnabled,
+    required this.onSelectChime,
+    required this.onToggleVibrationOnly,
+    required this.onToggleMaskLockScreen,
+    required this.onOpenQuietHours,
+  });
+
+  final AppPreferences prefs;
+  final Color accent;
+  final bool quietHoursEnabled;
+  final ValueChanged<BuiltInChime> onSelectChime;
+  final ValueChanged<bool> onToggleVibrationOnly;
+  final ValueChanged<bool> onToggleMaskLockScreen;
+  final VoidCallback onOpenQuietHours;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SectionTitle('AUDIO, PRIVACY & QUIET HOURS', accent: accent),
+        const SizedBox(height: 8),
+        RetroSurfaceCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final chime in BuiltInChime.values)
+                    RetroTogglePill(
+                      key: Key('chime_${chime.storageKey}'),
+                      label: chime.label,
+                      selected: prefs.selectedChime == chime,
                       activeColor: accent,
-                      onChanged: (value) => _patchPrefs(
-                        (p) => p.copyWith(vibrationOnly: value),
-                      ),
+                      onTap: () => onSelectChime(chime),
                     ),
-                    const SizedBox(height: 8),
-                    RetroSwitchCard(
-                      switchKey: const Key('lock_screen_mask_switch'),
-                      label: 'Mask lock-screen details',
-                      value: prefs.maskLockScreen,
-                      activeColor: accent,
-                      onChanged: (value) => _patchPrefs(
-                        (p) => p.copyWith(maskLockScreen: value),
-                      ),
-                      child: const Padding(
-                        padding: EdgeInsets.only(bottom: 8),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Shows "1 Reminder Due" when locked',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: TooDooColors.textMuted,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    OutlinedButton.icon(
-                      key: const Key('settings_quiet_hours_button'),
-                      onPressed: _openQuietHours,
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: TooDooColors.border),
-                        foregroundColor: TooDooColors.textPrimary,
-                      ),
-                      icon: const Icon(Icons.bedtime_outlined, size: 16),
-                      label: Text(
-                        coordinator.quietHours.enabled
-                            ? 'Quiet Hours (Enabled)'
-                            : 'Configure Quiet Hours',
-                      ),
-                    ),
-                  ],
-                ),
+                ],
               ),
-              const SizedBox(height: 18),
-              _SectionTitle('LOCAL BACKUP (NO SECRETS)', accent: accent),
+              const SizedBox(height: 10),
+              RetroSwitchCard(
+                switchKey: const Key('vibration_only_switch'),
+                label: 'Vibration only',
+                value: prefs.vibrationOnly,
+                activeColor: accent,
+                onChanged: onToggleVibrationOnly,
+              ),
               const SizedBox(height: 8),
-              RetroSurfaceCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Text(
-                      'Exports Reminders, Schedule Rules, Occurrences, History, '
-                      'Quiet Hours, and preferences as versioned JSON. '
-                      'BYOK credentials remain strictly in Secure Storage.',
+              RetroSwitchCard(
+                switchKey: const Key('lock_screen_mask_switch'),
+                label: 'Mask lock-screen details',
+                value: prefs.maskLockScreen,
+                activeColor: accent,
+                onChanged: onToggleMaskLockScreen,
+                child: const Padding(
+                  padding: EdgeInsets.only(bottom: 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Shows "1 Reminder Due" when locked',
                       style: TextStyle(
                         fontSize: 12,
                         color: TooDooColors.textMuted,
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: FilledButton(
-                            key: const Key('export_json_button'),
-                            onPressed: _generateExport,
-                            style: FilledButton.styleFrom(
-                              backgroundColor: accent,
-                              foregroundColor: TooDooColors.canvas,
-                            ),
-                            child: const Text('Export JSON'),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: OutlinedButton(
-                            key: const Key('import_json_button'),
-                            onPressed: _openImportDialog,
-                            style: OutlinedButton.styleFrom(
-                              side: const BorderSide(color: TooDooColors.border),
-                              foregroundColor: TooDooColors.textPrimary,
-                            ),
-                            child: const Text('Import JSON'),
-                          ),
-                        ),
-                      ],
-                    ),
-                    if (_exportedJson != null) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        decoration: BoxDecoration(
-                          color: TooDooColors.surfaceElevated,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: TooDooColors.border),
-                        ),
-                        padding: const EdgeInsets.all(10),
-                        constraints: const BoxConstraints(maxHeight: 200),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Expanded(
-                              child: SingleChildScrollView(
-                                child: SelectableText(
-                                  _exportedJson!,
-                                  key: const Key('backup_json_output'),
-                                  style: TooDooTheme.monoNumeric.copyWith(
-                                    fontSize: 11,
-                                    color: TooDooColors.textPrimary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: TextButton.icon(
-                                onPressed: () {
-                                  Clipboard.setData(
-                                    ClipboardData(text: _exportedJson!),
-                                  );
-                                  showRetroSnackBar(
-                                    context,
-                                    'Backup JSON copied',
-                                  );
-                                },
-                                icon: const Icon(Icons.copy, size: 14),
-                                label: const Text('Copy'),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                key: const Key('settings_quiet_hours_button'),
+                onPressed: onOpenQuietHours,
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: TooDooColors.border),
+                  foregroundColor: TooDooColors.textPrimary,
+                ),
+                icon: const Icon(Icons.bedtime_outlined, size: 16),
+                label: Text(
+                  quietHoursEnabled
+                      ? 'Quiet Hours (Enabled)'
+                      : 'Configure Quiet Hours',
                 ),
               ),
             ],
-            ),
-          );
-        },
-      ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _BackupSection extends StatelessWidget {
+  const _BackupSection({
+    required this.accent,
+    required this.exportedJson,
+    required this.onExport,
+    required this.onImport,
+    required this.onCopy,
+  });
+
+  final Color accent;
+  final String? exportedJson;
+  final VoidCallback onExport;
+  final VoidCallback onImport;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SectionTitle('LOCAL BACKUP (NO SECRETS)', accent: accent),
+        const SizedBox(height: 8),
+        RetroSurfaceCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Exports Reminders, Schedule Rules, Occurrences, History, '
+                'Quiet Hours, and preferences as versioned JSON. '
+                'BYOK credentials remain strictly in Secure Storage.',
+                style: TextStyle(fontSize: 12, color: TooDooColors.textMuted),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton(
+                      key: const Key('export_json_button'),
+                      onPressed: onExport,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: accent,
+                        foregroundColor: TooDooColors.canvas,
+                      ),
+                      child: const Text('Export JSON'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton(
+                      key: const Key('import_json_button'),
+                      onPressed: onImport,
+                      style: OutlinedButton.styleFrom(
+                        side: const BorderSide(color: TooDooColors.border),
+                        foregroundColor: TooDooColors.textPrimary,
+                      ),
+                      child: const Text('Import JSON'),
+                    ),
+                  ),
+                ],
+              ),
+              if (exportedJson != null) ...[
+                const SizedBox(height: 12),
+                Container(
+                  decoration: BoxDecoration(
+                    color: TooDooColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: TooDooColors.border),
+                  ),
+                  padding: const EdgeInsets.all(10),
+                  constraints: const BoxConstraints(maxHeight: 200),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: SingleChildScrollView(
+                          child: SelectableText(
+                            exportedJson!,
+                            key: const Key('backup_json_output'),
+                            style: TooDooTheme.monoNumeric.copyWith(
+                              fontSize: 11,
+                              color: TooDooColors.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: onCopy,
+                          icon: const Icon(Icons.copy, size: 14),
+                          label: const Text('Copy'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
@@ -457,6 +593,13 @@ class _ImportBackupDialogState extends State<_ImportBackupDialog> {
           _errorMessage = err.message;
         });
       }
+    } on Object catch (err) {
+      if (mounted) {
+        setState(() {
+          _importing = false;
+          _errorMessage = 'Import failed: $err';
+        });
+      }
     }
   }
 
@@ -464,6 +607,7 @@ class _ImportBackupDialogState extends State<_ImportBackupDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       backgroundColor: TooDooColors.surface,
+      scrollable: true,
       title: const Text('Import JSON Backup'),
       content: SizedBox(
         width: 420,

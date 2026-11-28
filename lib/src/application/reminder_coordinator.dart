@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../data/reminder_repository.dart';
@@ -47,6 +49,20 @@ class ReminderCoordinator extends ChangeNotifier {
   QuietHoursConfig _quietHours = const QuietHoursConfig();
   AppPreferences _preferences = const AppPreferences();
   HealthCheckStatus _healthCheckStatus = const HealthCheckStatus.healthy();
+  Future<void> _operationChain = Future<void>.value();
+  Set<String>? _presentedIdsRecorder;
+
+  Future<T> _enqueue<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _operationChain = _operationChain.then((_) async {
+      try {
+        completer.complete(await action());
+      } on Object catch (err, stackTrace) {
+        completer.completeError(err, stackTrace);
+      }
+    });
+    return completer.future;
+  }
 
   /// Current local timestamp from [Clock].
   DateTime get currentTime => _clock.now();
@@ -92,52 +108,72 @@ class ReminderCoordinator extends ChangeNotifier {
 
   /// Loads persisted reminders, Quiet Hours, preferences, and Health Check,
   /// cleans up expired Trash, and fires due triggers.
-  Future<void> initialize() async {
-    _quietHours = await _repository.loadQuietHours();
-    _preferences = await _repository.loadPreferences();
-    _healthCheckStatus = await _platformBridge.getHealthCheckStatus();
-    await cleanupExpiredDeletedReminders();
-    await _reloadTimeline();
-    await fireDueReminders();
-    notifyListeners();
+  Future<void> initialize() {
+    return _enqueue(() async {
+      _quietHours = await _repository.loadQuietHours();
+      _preferences = await _repository.loadPreferences();
+      await _refreshHealthCheckLocked(notify: false);
+      await _cleanupExpiredDeletedRemindersLocked();
+      await _reloadTimeline();
+      await _fireDueRemindersLocked(notify: false);
+      notifyListeners();
+    });
   }
 
   /// Runs periodic tick maintenance: cleans >=7d Trash, refreshes Health Check,
   /// and triggers due reminders.
-  Future<void> runPeriodicMaintenance() async {
-    await cleanupExpiredDeletedReminders();
-    final previousHealth = _healthCheckStatus;
-    await refreshHealthCheck(notify: false);
-    final healthChanged = _healthCheckStatus != previousHealth;
-    await fireDueReminders();
-    if (healthChanged) {
-      notifyListeners();
-    }
+  Future<void> runPeriodicMaintenance() {
+    return _enqueue(() async {
+      await _cleanupExpiredDeletedRemindersLocked();
+      final previousHealth = _healthCheckStatus;
+      await _refreshHealthCheckLocked(notify: false);
+      final healthChanged = _healthCheckStatus != previousHealth;
+      final dueChanged = await _fireDueRemindersLocked(notify: false);
+      if (healthChanged && !dueChanged) {
+        notifyListeners();
+      }
+    });
   }
 
   /// Updates global [QuietHoursConfig] and persists it in SQLite.
-  Future<void> updateQuietHours(QuietHoursConfig config) async {
-    _quietHours = config;
-    await _repository.saveQuietHours(config);
-    notifyListeners();
+  Future<void> updateQuietHours(QuietHoursConfig config) {
+    return _enqueue(() async {
+      await _repository.saveQuietHours(config);
+      _quietHours = config;
+      notifyListeners();
+    });
   }
 
   /// Validates and persists non-secret [AppPreferences] in SQLite.
-  Future<void> updatePreferences(AppPreferences preferences) async {
-    preferences.validate();
-    final audioChanged =
-        preferences.selectedChime != _preferences.selectedChime ||
-        preferences.vibrationOnly != _preferences.vibrationOnly;
-    _preferences = preferences;
-    await _repository.savePreferences(preferences);
-    if (audioChanged) {
-      await _reschedulePendingTriggers();
-    }
-    notifyListeners();
+  Future<void> updatePreferences(AppPreferences preferences) {
+    return _enqueue(() async {
+      preferences.validate();
+      final previous = _preferences;
+      final audioChanged =
+          preferences.selectedChime != previous.selectedChime ||
+          preferences.vibrationOnly != previous.vibrationOnly;
+      final displayChanged =
+          audioChanged || preferences.maskLockScreen != previous.maskLockScreen;
+      await _repository.savePreferences(preferences);
+      _preferences = preferences;
+      if (audioChanged) {
+        await _rescheduleNextTriggers();
+      }
+      if (displayChanged) {
+        await _refreshStickyDueNotifications();
+      }
+      notifyListeners();
+    });
   }
 
   /// Queries OS readiness status via [PlatformBridge].
-  Future<HealthCheckStatus> refreshHealthCheck({bool notify = true}) async {
+  Future<HealthCheckStatus> refreshHealthCheck({bool notify = true}) {
+    return _enqueue(() => _refreshHealthCheckLocked(notify: notify));
+  }
+
+  Future<HealthCheckStatus> _refreshHealthCheckLocked({
+    required bool notify,
+  }) async {
     final next = await _platformBridge.getHealthCheckStatus();
     if (next != _healthCheckStatus) {
       _healthCheckStatus = next;
@@ -154,316 +190,392 @@ class ReminderCoordinator extends ChangeNotifier {
   }
 
   /// Serializes all SQLite scheduling records and non-secret settings to JSON.
-  Future<String> exportBackupJson() async {
-    final reminders = await _repository.listAllReminders();
-    final occurrences = await _repository.listAllOccurrences();
-    return _backupService.encodeBackup(
-      reminders: reminders,
-      occurrences: occurrences,
-      quietHours: _quietHours,
-      preferences: _preferences,
-      exportedAt: _clock.now(),
-    );
+  Future<String> exportBackupJson() {
+    return _enqueue(() async {
+      final reminders = await _repository.listAllReminders();
+      final occurrences = await _repository.listAllOccurrences();
+      return _backupService.encodeBackup(
+        reminders: reminders,
+        occurrences: occurrences,
+        quietHours: _quietHours,
+        preferences: _preferences,
+        exportedAt: _clock.now(),
+      );
+    });
   }
 
-  /// Validates a versioned JSON backup before atomically restoring SQLite and
-  /// recalculating scheduled triggers via [PlatformBridge].
-  Future<void> importBackupJson(String rawJson) async {
-    final snapshot = _backupService.decodeAndValidate(rawJson);
-    final existing = await _repository.listAllReminders();
-    for (final reminder in existing) {
-      await _platformBridge.cancelTrigger(reminder.id);
-      await _clearNotificationsAndAudio(reminder.id);
-    }
+  /// Validates a versioned JSON backup before atomically restoring SQLite,
+  /// re-presenting `Due` alerts, and recalculating future triggers via [PlatformBridge].
+  Future<void> importBackupJson(String rawJson) {
+    return _enqueue(() async {
+      final snapshot = _backupService.decodeAndValidate(rawJson);
+      final previousIds = (await _repository.listAllReminders())
+          .map((r) => r.id)
+          .toList();
 
-    await _repository.restoreSnapshot(
-      reminders: snapshot.reminders,
-      occurrences: snapshot.occurrences,
-      quietHours: snapshot.quietHours,
-      preferences: snapshot.preferences,
-    );
-    _quietHours = snapshot.quietHours;
-    _preferences = snapshot.preferences;
-    await cleanupExpiredDeletedReminders();
-    await _reloadTimeline();
-    await _reschedulePendingTriggers();
-    await fireDueReminders();
-    notifyListeners();
+      await _repository.restoreSnapshot(
+        reminders: snapshot.reminders,
+        occurrences: snapshot.occurrences,
+        quietHours: snapshot.quietHours,
+        preferences: snapshot.preferences,
+      );
+      _quietHours = snapshot.quietHours;
+      _preferences = snapshot.preferences;
+
+      for (final id in previousIds) {
+        await _platformBridge.cancelTrigger(id);
+        await _clearNotificationsAndAudio(id);
+      }
+
+      await _cleanupExpiredDeletedRemindersLocked();
+      await _reloadTimeline();
+
+      final alertedDuringFire = <String>{};
+      _presentedIdsRecorder = alertedDuringFire;
+      try {
+        await _fireDueRemindersLocked(notify: false);
+      } finally {
+        _presentedIdsRecorder = null;
+      }
+      await _reloadTimeline();
+
+      final now = _clock.now();
+      for (final reminder in _timelineReminders) {
+        if (reminder.state == ReminderState.due &&
+            !alertedDuringFire.contains(reminder.id) &&
+            (reminder.sticky || reminder.alarmRinging)) {
+          await _presentDueAlert(
+            reminder,
+            silent:
+                !reminder.alarmRinging ||
+                _isSilentDelivery(reminder.alertMode, now),
+          );
+        }
+      }
+
+      await _rescheduleNextTriggers();
+      notifyListeners();
+    });
   }
 
-  Future<void> _reschedulePendingTriggers() async {
+  Future<void> _rescheduleNextTriggers() async {
     for (final reminder in _timelineReminders) {
-      final hasPendingTrigger =
+      final hasNextTrigger =
           reminder.state == ReminderState.scheduled ||
           reminder.state == ReminderState.snoozed ||
           (reminder.state == ReminderState.due &&
-              (reminder.nextOccurrenceAt != null || reminder.nextNagAt != null));
-      if (hasPendingTrigger) {
+              (reminder.nextOccurrenceAt != null ||
+                  reminder.nextNagAt != null));
+      if (hasNextTrigger) {
         await _schedulePlatformTrigger(reminder);
       }
     }
   }
 
-  /// Creates and schedules a one-shot exact-datetime [Reminder].
-  Future<Reminder> createOneShotReminder(OneShotReminderInput input) async {
-    final trimmedTitle = _validateTitle(input.title);
-    input.followUpNag?.validate();
-    final now = _clock.now();
-    if (!input.triggerAt.isAfter(now)) {
-      throw ArgumentError('Reminder trigger time must be in the future');
+  Future<void> _refreshStickyDueNotifications() async {
+    for (final reminder in _timelineReminders) {
+      if (reminder.state == ReminderState.due && reminder.sticky) {
+        await _presentDueAlert(reminder, silent: true);
+      }
     }
+  }
 
-    final alertMode = input.alertMode ?? _preferences.defaultAlertMode;
-    final sticky = input.sticky ?? _preferences.defaultStickyFor(alertMode);
-
-    final reminder = Reminder(
-      id: generateUuidV4(),
-      title: trimmedTitle,
-      notes: _normalizeOptionalText(input.notes),
-      kind: ReminderKind.oneShotDatetime,
-      state: ReminderState.scheduled,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: input.triggerAt,
-      timezoneAnchor: input.timezoneAnchor,
-      utcOffsetMinutes: _clock.utcOffset.inMinutes,
-      followUpNag: input.followUpNag,
-      createdAt: now,
-      updatedAt: now,
+  ({AlertMode alertMode, bool sticky, FollowUpNagConfig? nag})
+  _resolveCreationDefaults({
+    AlertMode? alertMode,
+    bool? sticky,
+    FollowUpNagConfig? followUpNag,
+  }) {
+    final resolvedMode = alertMode ?? _preferences.defaultAlertMode;
+    final resolvedSticky =
+        sticky ?? _preferences.defaultStickyFor(resolvedMode);
+    final resolvedNag = followUpNag?.withDefaultMaxCount(
+      _preferences.defaultFollowUpNagMaxCount,
     );
+    resolvedNag?.validate();
+    return (alertMode: resolvedMode, sticky: resolvedSticky, nag: resolvedNag);
+  }
 
-    return _persistAndScheduleNew(reminder);
+  /// Creates and schedules a one-shot exact-datetime [Reminder].
+  Future<Reminder> createOneShotReminder(OneShotReminderInput input) {
+    return _enqueue(() async {
+      final trimmedTitle = _validateTitle(input.title);
+      final defaults = _resolveCreationDefaults(
+        alertMode: input.alertMode,
+        sticky: input.sticky,
+        followUpNag: input.followUpNag,
+      );
+      final now = _clock.now();
+      if (!input.triggerAt.isAfter(now)) {
+        throw ArgumentError('Reminder trigger time must be in the future');
+      }
+
+      final reminder = Reminder(
+        id: generateUuidV4(),
+        title: trimmedTitle,
+        notes: _normalizeOptionalText(input.notes),
+        kind: ReminderKind.oneShotDatetime,
+        state: ReminderState.scheduled,
+        alertMode: defaults.alertMode,
+        sticky: defaults.sticky,
+        scheduledAt: input.triggerAt,
+        timezoneAnchor: input.timezoneAnchor,
+        utcOffsetMinutes: _clock.utcOffset.inMinutes,
+        followUpNag: defaults.nag,
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      return _persistAndScheduleNew(reminder);
+    });
   }
 
   /// Creates and schedules a relative-offset [Countdown] [Reminder].
-  Future<Reminder> createCountdownReminder(CountdownReminderInput input) async {
-    final trimmedTitle = _validateTitle(input.title);
-    input.followUpNag?.validate();
-    if (input.offset <= Duration.zero) {
-      throw ArgumentError('Countdown offset must be positive');
-    }
-    final now = _clock.now();
-    final alertMode = input.alertMode ?? _preferences.defaultAlertMode;
-    final sticky = input.sticky ?? _preferences.defaultStickyFor(alertMode);
+  Future<Reminder> createCountdownReminder(CountdownReminderInput input) {
+    return _enqueue(() async {
+      final trimmedTitle = _validateTitle(input.title);
+      final defaults = _resolveCreationDefaults(
+        alertMode: input.alertMode,
+        sticky: input.sticky,
+        followUpNag: input.followUpNag,
+      );
+      if (input.offset <= Duration.zero) {
+        throw ArgumentError('Countdown offset must be positive');
+      }
+      final now = _clock.now();
 
-    final reminder = Reminder(
-      id: generateUuidV4(),
-      title: trimmedTitle,
-      notes: _normalizeOptionalText(input.notes),
-      kind: ReminderKind.countdown,
-      state: ReminderState.scheduled,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: now.add(input.offset),
-      timezoneAnchor: TimezoneAnchor.utcInstant,
-      utcOffsetMinutes: _clock.utcOffset.inMinutes,
-      followUpNag: input.followUpNag,
-      createdAt: now,
-      updatedAt: now,
-    );
+      final reminder = Reminder(
+        id: generateUuidV4(),
+        title: trimmedTitle,
+        notes: _normalizeOptionalText(input.notes),
+        kind: ReminderKind.countdown,
+        state: ReminderState.scheduled,
+        alertMode: defaults.alertMode,
+        sticky: defaults.sticky,
+        scheduledAt: now.add(input.offset),
+        timezoneAnchor: TimezoneAnchor.utcInstant,
+        utcOffsetMinutes: _clock.utcOffset.inMinutes,
+        followUpNag: defaults.nag,
+        createdAt: now,
+        updatedAt: now,
+      );
 
-    return _persistAndScheduleNew(reminder);
+      return _persistAndScheduleNew(reminder);
+    });
   }
 
   /// Creates and schedules a [Recurring Schedule] [Reminder].
-  Future<Reminder> createRecurringSchedule(RecurringScheduleInput input) async {
-    final trimmedTitle = _validateTitle(input.title);
-    input.followUpNag?.validate();
-    ScheduleCalculator.validateRule(input.rule);
-    final now = _clock.now();
-    final aligned = ScheduleCalculator.alignInitialTrigger(
-      input.firstTriggerAt,
-      input.rule,
-    );
-    if (aligned == null || aligned.isBefore(now)) {
-      throw ArgumentError('First trigger must fall within rule bounds');
-    }
+  Future<Reminder> createRecurringSchedule(RecurringScheduleInput input) {
+    return _enqueue(() async {
+      final trimmedTitle = _validateTitle(input.title);
+      final defaults = _resolveCreationDefaults(
+        alertMode: input.alertMode,
+        sticky: input.sticky,
+        followUpNag: input.followUpNag,
+      );
+      ScheduleCalculator.validateRule(input.rule);
+      final now = _clock.now();
+      final aligned = ScheduleCalculator.alignInitialTrigger(
+        input.firstTriggerAt,
+        input.rule,
+      );
+      if (aligned == null || aligned.isBefore(now)) {
+        throw ArgumentError('First trigger must fall within rule bounds');
+      }
 
-    final alertMode = input.alertMode ?? _preferences.defaultAlertMode;
-    final sticky = input.sticky ?? _preferences.defaultStickyFor(alertMode);
+      final reminder = Reminder(
+        id: generateUuidV4(),
+        title: trimmedTitle,
+        notes: _normalizeOptionalText(input.notes),
+        kind: ReminderKind.recurring,
+        state: ReminderState.scheduled,
+        alertMode: defaults.alertMode,
+        sticky: defaults.sticky,
+        scheduledAt: aligned,
+        timezoneAnchor: input.timezoneAnchor,
+        utcOffsetMinutes: _clock.utcOffset.inMinutes,
+        followUpNag: defaults.nag,
+        scheduleRule: input.rule,
+        createdAt: now,
+        updatedAt: now,
+      );
 
-    final reminder = Reminder(
-      id: generateUuidV4(),
-      title: trimmedTitle,
-      notes: _normalizeOptionalText(input.notes),
-      kind: ReminderKind.recurring,
-      state: ReminderState.scheduled,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: aligned,
-      timezoneAnchor: input.timezoneAnchor,
-      utcOffsetMinutes: _clock.utcOffset.inMinutes,
-      followUpNag: input.followUpNag,
-      scheduleRule: input.rule,
-      createdAt: now,
-      updatedAt: now,
-    );
-
-    return _persistAndScheduleNew(reminder);
+      return _persistAndScheduleNew(reminder);
+    });
   }
 
   /// Updates an existing one-shot [Reminder] and re-syncs OS triggers/alerts.
   Future<Reminder> updateOneShotReminder({
     required String id,
     required OneShotReminderInput input,
-  }) async {
-    final existing = await _requireReminder(id);
-    final trimmedTitle = _validateTitle(input.title);
-    input.followUpNag?.validate();
-    final normalizedNotes = _normalizeOptionalText(input.notes);
-    final now = _clock.now();
+  }) {
+    return _enqueue(() async {
+      final existing = await _requireReminder(id);
+      final trimmedTitle = _validateTitle(input.title);
+      input.followUpNag?.validate();
+      final normalizedNotes = _normalizeOptionalText(input.notes);
+      final now = _clock.now();
 
-    final isFuture = input.triggerAt.isAfter(now);
-    if (!isFuture && existing.state != ReminderState.due) {
-      throw ArgumentError('Reminder trigger time must be in the future');
-    }
+      final isFuture = input.triggerAt.isAfter(now);
+      if (!isFuture && existing.state != ReminderState.due) {
+        throw ArgumentError('Reminder trigger time must be in the future');
+      }
 
-    final alertMode = input.alertMode ?? existing.alertMode;
-    final sticky = input.sticky ?? existing.sticky;
-    final nextState = isFuture ? ReminderState.scheduled : ReminderState.due;
-    final nextNag = nextState == ReminderState.due
-        ? _computeNagAfterEdit(existing, input.followUpNag, now)
-        : null;
-    final downgradeAlarm =
-        nextState == ReminderState.due && _isAlarmDowngraded(alertMode, now);
+      final alertMode = input.alertMode ?? existing.alertMode;
+      final sticky = input.sticky ?? existing.sticky;
+      final nextState = isFuture ? ReminderState.scheduled : ReminderState.due;
+      final nextNag = nextState == ReminderState.due
+          ? _computeNagAfterEdit(existing, input.followUpNag, now)
+          : null;
+      final downgradeAlarm =
+          nextState == ReminderState.due && _isAlarmDowngraded(alertMode, now);
 
-    final updated = existing.copyWith(
-      title: trimmedTitle,
-      notes: normalizedNotes,
-      clearNotes: normalizedNotes == null,
-      kind: ReminderKind.oneShotDatetime,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: input.triggerAt,
-      clearNextOccurrenceAt: true,
-      state: nextState,
-      clearSnoozedUntil: true,
-      timezoneAnchor: input.timezoneAnchor,
-      utcOffsetMinutes: _clock.utcOffset.inMinutes,
-      followUpNag: input.followUpNag,
-      clearFollowUpNag: input.followUpNag == null,
-      nagsSentCount: isFuture ? 0 : existing.nagsSentCount,
-      nextNagAt: nextNag,
-      clearNextNagAt: nextNag == null,
-      alarmRinging:
-          nextState == ReminderState.due &&
-          alertMode == AlertMode.alarm &&
-          !downgradeAlarm,
-      clearScheduleRule: true,
-      updatedAt: now,
-    );
+      final updated = existing.copyWith(
+        title: trimmedTitle,
+        notes: normalizedNotes,
+        clearNotes: normalizedNotes == null,
+        kind: ReminderKind.oneShotDatetime,
+        alertMode: alertMode,
+        sticky: sticky,
+        scheduledAt: input.triggerAt,
+        clearNextOccurrenceAt: true,
+        state: nextState,
+        clearSnoozedUntil: true,
+        timezoneAnchor: input.timezoneAnchor,
+        utcOffsetMinutes: _clock.utcOffset.inMinutes,
+        followUpNag: input.followUpNag,
+        clearFollowUpNag: input.followUpNag == null,
+        nagsSentCount: isFuture ? 0 : existing.nagsSentCount,
+        nextNagAt: nextNag,
+        clearNextNagAt: nextNag == null,
+        alarmRinging:
+            nextState == ReminderState.due &&
+            alertMode == AlertMode.alarm &&
+            !downgradeAlarm,
+        clearScheduleRule: true,
+        updatedAt: now,
+      );
 
-    return _saveUpdatedReminder(updated, now);
+      return _saveUpdatedReminder(updated, now);
+    });
   }
 
   /// Updates an existing [Countdown] [Reminder] and re-syncs its OS trigger.
   Future<Reminder> updateCountdownReminder({
     required String id,
     required CountdownReminderInput input,
-  }) async {
-    final existing = await _requireReminder(id);
-    final trimmedTitle = _validateTitle(input.title);
-    input.followUpNag?.validate();
-    if (input.offset <= Duration.zero) {
-      throw ArgumentError('Countdown offset must be positive');
-    }
-    final normalizedNotes = _normalizeOptionalText(input.notes);
-    final now = _clock.now();
-    final alertMode = input.alertMode ?? existing.alertMode;
-    final sticky = input.sticky ?? existing.sticky;
+  }) {
+    return _enqueue(() async {
+      final existing = await _requireReminder(id);
+      final trimmedTitle = _validateTitle(input.title);
+      input.followUpNag?.validate();
+      if (input.offset <= Duration.zero) {
+        throw ArgumentError('Countdown offset must be positive');
+      }
+      final normalizedNotes = _normalizeOptionalText(input.notes);
+      final now = _clock.now();
+      final alertMode = input.alertMode ?? existing.alertMode;
+      final sticky = input.sticky ?? existing.sticky;
 
-    final updated = existing.copyWith(
-      title: trimmedTitle,
-      notes: normalizedNotes,
-      clearNotes: normalizedNotes == null,
-      kind: ReminderKind.countdown,
-      state: ReminderState.scheduled,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: now.add(input.offset),
-      clearNextOccurrenceAt: true,
-      clearSnoozedUntil: true,
-      timezoneAnchor: TimezoneAnchor.utcInstant,
-      utcOffsetMinutes: _clock.utcOffset.inMinutes,
-      followUpNag: input.followUpNag,
-      clearFollowUpNag: input.followUpNag == null,
-      nagsSentCount: 0,
-      clearNextNagAt: true,
-      alarmRinging: false,
-      clearScheduleRule: true,
-      updatedAt: now,
-    );
+      final updated = existing.copyWith(
+        title: trimmedTitle,
+        notes: normalizedNotes,
+        clearNotes: normalizedNotes == null,
+        kind: ReminderKind.countdown,
+        state: ReminderState.scheduled,
+        alertMode: alertMode,
+        sticky: sticky,
+        scheduledAt: now.add(input.offset),
+        clearNextOccurrenceAt: true,
+        clearSnoozedUntil: true,
+        timezoneAnchor: TimezoneAnchor.utcInstant,
+        utcOffsetMinutes: _clock.utcOffset.inMinutes,
+        followUpNag: input.followUpNag,
+        clearFollowUpNag: input.followUpNag == null,
+        nagsSentCount: 0,
+        clearNextNagAt: true,
+        alarmRinging: false,
+        clearScheduleRule: true,
+        updatedAt: now,
+      );
 
-    return _saveUpdatedReminder(updated, now);
+      return _saveUpdatedReminder(updated, now);
+    });
   }
 
   /// Updates an existing [Reminder] as a [Recurring Schedule].
   Future<Reminder> updateRecurringSchedule({
     required String id,
     required RecurringScheduleInput input,
-  }) async {
-    final existing = await _requireReminder(id);
-    final trimmedTitle = _validateTitle(input.title);
-    input.followUpNag?.validate();
-    ScheduleCalculator.validateRule(input.rule);
-    final normalizedNotes = _normalizeOptionalText(input.notes);
-    final now = _clock.now();
+  }) {
+    return _enqueue(() async {
+      final existing = await _requireReminder(id);
+      final trimmedTitle = _validateTitle(input.title);
+      input.followUpNag?.validate();
+      ScheduleCalculator.validateRule(input.rule);
+      final normalizedNotes = _normalizeOptionalText(input.notes);
+      final now = _clock.now();
 
-    final aligned = ScheduleCalculator.alignInitialTrigger(
-      input.firstTriggerAt,
-      input.rule,
-    );
-    if (aligned == null ||
-        (aligned.isBefore(now) && existing.state != ReminderState.due)) {
-      throw ArgumentError('First trigger must fall within rule bounds');
-    }
+      final aligned = ScheduleCalculator.alignInitialTrigger(
+        input.firstTriggerAt,
+        input.rule,
+      );
+      if (aligned == null ||
+          (aligned.isBefore(now) && existing.state != ReminderState.due)) {
+        throw ArgumentError('First trigger must fall within rule bounds');
+      }
 
-    final alertMode = input.alertMode ?? existing.alertMode;
-    final sticky = input.sticky ?? existing.sticky;
-    final nextState = aligned.isAfter(now)
-        ? ReminderState.scheduled
-        : ReminderState.due;
-    final nextNag = nextState == ReminderState.due
-        ? _computeNagAfterEdit(existing, input.followUpNag, now)
-        : null;
-    final downgradeAlarm =
-        nextState == ReminderState.due && _isAlarmDowngraded(alertMode, now);
+      final alertMode = input.alertMode ?? existing.alertMode;
+      final sticky = input.sticky ?? existing.sticky;
+      final nextState = aligned.isAfter(now)
+          ? ReminderState.scheduled
+          : ReminderState.due;
+      final nextNag = nextState == ReminderState.due
+          ? _computeNagAfterEdit(existing, input.followUpNag, now)
+          : null;
+      final downgradeAlarm =
+          nextState == ReminderState.due && _isAlarmDowngraded(alertMode, now);
 
-    final updated = existing.copyWith(
-      title: trimmedTitle,
-      notes: normalizedNotes,
-      clearNotes: normalizedNotes == null,
-      kind: ReminderKind.recurring,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: aligned,
-      clearNextOccurrenceAt: true,
-      state: nextState,
-      clearSnoozedUntil: true,
-      timezoneAnchor: input.timezoneAnchor,
-      utcOffsetMinutes: _clock.utcOffset.inMinutes,
-      followUpNag: input.followUpNag,
-      clearFollowUpNag: input.followUpNag == null,
-      nagsSentCount: nextState == ReminderState.scheduled
-          ? 0
-          : existing.nagsSentCount,
-      nextNagAt: nextNag,
-      clearNextNagAt: nextNag == null,
-      alarmRinging:
-          nextState == ReminderState.due &&
-          alertMode == AlertMode.alarm &&
-          !downgradeAlarm,
-      scheduleRule: input.rule.copyWith(
-        issuedOccurrences: existing.scheduleRule?.issuedOccurrences ?? 0,
-      ),
-      updatedAt: now,
-    );
+      final updated = existing.copyWith(
+        title: trimmedTitle,
+        notes: normalizedNotes,
+        clearNotes: normalizedNotes == null,
+        kind: ReminderKind.recurring,
+        alertMode: alertMode,
+        sticky: sticky,
+        scheduledAt: aligned,
+        clearNextOccurrenceAt: true,
+        state: nextState,
+        clearSnoozedUntil: true,
+        timezoneAnchor: input.timezoneAnchor,
+        utcOffsetMinutes: _clock.utcOffset.inMinutes,
+        followUpNag: input.followUpNag,
+        clearFollowUpNag: input.followUpNag == null,
+        nagsSentCount: nextState == ReminderState.scheduled
+            ? 0
+            : existing.nagsSentCount,
+        nextNagAt: nextNag,
+        clearNextNagAt: nextNag == null,
+        alarmRinging:
+            nextState == ReminderState.due &&
+            alertMode == AlertMode.alarm &&
+            !downgradeAlarm,
+        scheduleRule: input.rule.copyWith(
+          issuedOccurrences: existing.scheduleRule?.issuedOccurrences ?? 0,
+        ),
+        updatedAt: now,
+      );
 
-    return _saveUpdatedReminder(updated, now);
+      return _saveUpdatedReminder(updated, now);
+    });
   }
 
   /// Evaluates scheduled, snoozed, coalescing, and Follow-Up Nag triggers.
-  Future<void> fireDueReminders() async {
+  Future<void> fireDueReminders() {
+    return _enqueue(() => _fireDueRemindersLocked(notify: true));
+  }
+
+  Future<bool> _fireDueRemindersLocked({required bool notify}) async {
     final now = _clock.now();
     final candidates = await _repository.listByStates([
       ReminderState.scheduled,
@@ -516,13 +628,20 @@ class ReminderCoordinator extends ChangeNotifier {
 
     if (changed) {
       await _reloadTimeline();
-      notifyListeners();
+      if (notify) {
+        notifyListeners();
+      }
     }
+    return changed;
   }
 
   /// Defers a [Reminder] by [duration], clearing active Sticky/Alarm alerts
   /// and resetting any pending Follow-Up Nag sequence until re-firing.
-  Future<Reminder> snoozeReminder(String id, Duration duration) async {
+  Future<Reminder> snoozeReminder(String id, Duration duration) {
+    return _enqueue(() => _snoozeReminderLocked(id, duration));
+  }
+
+  Future<Reminder> _snoozeReminderLocked(String id, Duration duration) async {
     if (duration <= Duration.zero) {
       throw ArgumentError('Snooze duration must be positive');
     }
@@ -546,23 +665,31 @@ class ReminderCoordinator extends ChangeNotifier {
   }
 
   /// Marks all currently ringing queued Alarms as Completed.
-  Future<void> completeAllRingingAlarms() async {
-    final ids = ringingAlarmQueue.map((r) => r.id).toList();
-    for (final id in ids) {
-      await completeReminder(id);
-    }
+  Future<void> completeAllRingingAlarms() {
+    return _enqueue(() async {
+      final ids = ringingAlarmQueue.map((r) => r.id).toList();
+      for (final id in ids) {
+        await _completeReminderLocked(id);
+      }
+    });
   }
 
   /// Snoozes all currently ringing queued Alarms by [duration].
-  Future<void> snoozeAllRingingAlarms(Duration duration) async {
-    final ids = ringingAlarmQueue.map((r) => r.id).toList();
-    for (final id in ids) {
-      await snoozeReminder(id, duration);
-    }
+  Future<void> snoozeAllRingingAlarms(Duration duration) {
+    return _enqueue(() async {
+      final ids = ringingAlarmQueue.map((r) => r.id).toList();
+      for (final id in ids) {
+        await _snoozeReminderLocked(id, duration);
+      }
+    });
   }
 
   /// Marks a [Reminder] or current recurring [Occurrence] as Completed.
-  Future<Reminder> completeReminder(String id) async {
+  Future<Reminder> completeReminder(String id) {
+    return _enqueue(() => _completeReminderLocked(id));
+  }
+
+  Future<Reminder> _completeReminderLocked(String id) async {
     final existing = await _requireReminder(id);
     final now = _clock.now();
 
@@ -580,98 +707,117 @@ class ReminderCoordinator extends ChangeNotifier {
 
   /// Manually retires a Scheduled, Due, or Snoozed [Reminder] without marking it
   /// Completed, halting triggers and alerts while preserving History.
-  Future<Reminder> archiveReminder(String id) async {
-    final existing = await _requireReminder(id);
-    if (existing.state != ReminderState.scheduled &&
-        existing.state != ReminderState.due &&
-        existing.state != ReminderState.snoozed) {
-      throw StateError(
-        'Only Scheduled, Due, or Snoozed reminders can be Archived',
-      );
-    }
-    final now = _clock.now();
-    final archived = _resetRuntimeAlerts(existing, ReminderState.archived, now)
-        .copyWith(clearSnoozedUntil: true, clearNextOccurrenceAt: true, missedCount: 0);
+  Future<Reminder> archiveReminder(String id) {
+    return _enqueue(() async {
+      final existing = await _requireReminder(id);
+      if (existing.state != ReminderState.scheduled &&
+          existing.state != ReminderState.due &&
+          existing.state != ReminderState.snoozed) {
+        throw StateError(
+          'Only Scheduled, Due, or Snoozed reminders can be Archived',
+        );
+      }
+      final now = _clock.now();
+      final archived =
+          _resetRuntimeAlerts(existing, ReminderState.archived, now).copyWith(
+            clearSnoozedUntil: true,
+            clearNextOccurrenceAt: true,
+            missedCount: 0,
+          );
 
-    await _repository.save(archived);
-    await _cancelAlertsAndReload(id);
-    return archived;
+      await _repository.save(archived);
+      await _cancelAlertsAndReload(id);
+      return archived;
+    });
   }
 
   /// Moves a [Reminder] to Deleted (7-day Trash), canceling active alerts.
-  Future<Reminder> deleteReminder(String id) async {
-    final existing = await _requireReminder(id);
-    final now = _clock.now();
-    final priorState = existing.state == ReminderState.deleted
-        ? (existing.preDeleteState ?? ReminderState.scheduled)
-        : existing.state;
-    final deleted = _resetRuntimeAlerts(existing, ReminderState.deleted, now)
-        .copyWith(deletedAt: now, preDeleteState: priorState);
+  Future<Reminder> deleteReminder(String id) {
+    return _enqueue(() async {
+      final existing = await _requireReminder(id);
+      final now = _clock.now();
+      final priorState = existing.state == ReminderState.deleted
+          ? (existing.preDeleteState ?? ReminderState.scheduled)
+          : existing.state;
+      final deleted = _resetRuntimeAlerts(
+        existing,
+        ReminderState.deleted,
+        now,
+      ).copyWith(deletedAt: now, preDeleteState: priorState);
 
-    await _repository.save(deleted);
-    await _cancelAlertsAndReload(id);
-    return deleted;
+      await _repository.save(deleted);
+      await _cancelAlertsAndReload(id);
+      return deleted;
+    });
   }
 
   /// Restores a Deleted [Reminder] to its prior state; no-ops if no longer Deleted.
-  Future<Reminder?> restoreReminder(String id) async {
-    final existing = await _repository.findById(id);
-    if (existing == null || existing.state != ReminderState.deleted) {
-      return existing;
-    }
-    final now = _clock.now();
-    final restoredState = existing.preDeleteState ?? ReminderState.scheduled;
-    final restoredNagAt = restoredState == ReminderState.due
-        ? _computeInitialNextNagAt(
-            nagConfig: existing.followUpNag,
-            now: now,
-            inQuietHours: _quietHours.isActiveAt(now),
-          )
-        : null;
-
-    final restored = existing.copyWith(
-      state: restoredState,
-      clearDeletedAt: true,
-      clearPreDeleteState: true,
-      nextNagAt: restoredNagAt,
-      clearNextNagAt: restoredNagAt == null,
-      alarmRinging:
-          restoredState == ReminderState.due &&
-          existing.alertMode == AlertMode.alarm &&
-          !_isAlarmDowngraded(existing.alertMode, now),
-      updatedAt: now,
-    );
-
-    await _repository.save(restored);
-    if (restored.state == ReminderState.scheduled ||
-        restored.state == ReminderState.snoozed) {
-      if (!restored.nextTriggerAt.isAfter(now)) {
-        await fireDueReminders();
-      } else {
-        await _schedulePlatformTrigger(restored);
+  Future<Reminder?> restoreReminder(String id) {
+    return _enqueue(() async {
+      final existing = await _repository.findById(id);
+      if (existing == null || existing.state != ReminderState.deleted) {
+        return existing;
       }
-    } else if (restored.state == ReminderState.due) {
-      await _presentDueAlert(
-        restored,
-        silent: _isSilentDelivery(restored.alertMode, now),
+      final now = _clock.now();
+      final restoredState = existing.preDeleteState ?? ReminderState.scheduled;
+      final restoredNagAt = restoredState == ReminderState.due
+          ? _computeInitialNextNagAt(
+              nagConfig: existing.followUpNag,
+              now: now,
+              inQuietHours: _quietHours.isActiveAt(now),
+            )
+          : null;
+
+      final restored = existing.copyWith(
+        state: restoredState,
+        clearDeletedAt: true,
+        clearPreDeleteState: true,
+        nextNagAt: restoredNagAt,
+        clearNextNagAt: restoredNagAt == null,
+        alarmRinging:
+            restoredState == ReminderState.due &&
+            existing.alertMode == AlertMode.alarm &&
+            !_isAlarmDowngraded(existing.alertMode, now),
+        updatedAt: now,
       );
-      if (restored.nextOccurrenceAt != null || restored.nextNagAt != null) {
-        await _schedulePlatformTrigger(restored);
+
+      await _repository.save(restored);
+      if (restored.state == ReminderState.scheduled ||
+          restored.state == ReminderState.snoozed) {
+        if (!restored.nextTriggerAt.isAfter(now)) {
+          await _fireDueRemindersLocked(notify: false);
+        } else {
+          await _schedulePlatformTrigger(restored);
+        }
+      } else if (restored.state == ReminderState.due) {
+        await _presentDueAlert(
+          restored,
+          silent: _isSilentDelivery(restored.alertMode, now),
+        );
+        if (restored.nextOccurrenceAt != null || restored.nextNagAt != null) {
+          await _schedulePlatformTrigger(restored);
+        }
       }
-    }
-    await _reloadTimeline();
-    notifyListeners();
-    return await _repository.findById(id) ?? restored;
+      await _reloadTimeline();
+      notifyListeners();
+      return await _repository.findById(id) ?? restored;
+    });
   }
 
   /// Permanently deletes a [Reminder] from local SQLite storage.
-  Future<void> permanentlyDeleteReminder(String id) async {
-    await _repository.deletePermanently(id);
-    await _cancelAlertsAndReload(id);
+  Future<void> permanentlyDeleteReminder(String id) {
+    return _enqueue(() async {
+      await _repository.deletePermanently(id);
+      await _cancelAlertsAndReload(id);
+    });
   }
 
   /// Permanently removes Deleted [Reminder] records older than 7 days.
-  Future<int> cleanupExpiredDeletedReminders() async {
+  Future<int> cleanupExpiredDeletedReminders() {
+    return _enqueue(_cleanupExpiredDeletedRemindersLocked);
+  }
+
+  Future<int> _cleanupExpiredDeletedRemindersLocked() async {
     final cutoff = _clock.now().subtract(
       const Duration(days: Reminder.trashRetentionDays),
     );
@@ -700,13 +846,14 @@ class ReminderCoordinator extends ChangeNotifier {
 
   /// Loads Deleted [Reminder] items in Trash sorted newest-deleted first.
   Future<List<Reminder>> loadTrash() async {
-    final deletedItems = List<Reminder>.of(
-      await _repository.listByStates([ReminderState.deleted]),
-    )..sort((a, b) {
-        final bTime = b.deletedAt ?? b.updatedAt;
-        final aTime = a.deletedAt ?? a.updatedAt;
-        return bTime.compareTo(aTime);
-      });
+    final deletedItems =
+        List<Reminder>.of(
+          await _repository.listByStates([ReminderState.deleted]),
+        )..sort((a, b) {
+          final bTime = b.deletedAt ?? b.updatedAt;
+          final aTime = a.deletedAt ?? a.updatedAt;
+          return bTime.compareTo(aTime);
+        });
     return deletedItems;
   }
 
@@ -732,56 +879,58 @@ class ReminderCoordinator extends ChangeNotifier {
   }
 
   /// Recomputes `wall_clock` triggers when the device timezone offset changes.
-  Future<void> handleTimezoneChanged() async {
-    final newOffsetMinutes = _clock.utcOffset.inMinutes;
-    final active = await _repository.listByStates([
-      ReminderState.scheduled,
-      ReminderState.snoozed,
-      ReminderState.due,
-    ]);
-    var changed = false;
+  Future<void> handleTimezoneChanged() {
+    return _enqueue(() async {
+      final newOffsetMinutes = _clock.utcOffset.inMinutes;
+      final active = await _repository.listByStates([
+        ReminderState.scheduled,
+        ReminderState.snoozed,
+        ReminderState.due,
+      ]);
+      var changed = false;
 
-    for (final reminder in active) {
-      if (reminder.utcOffsetMinutes == newOffsetMinutes) {
-        continue;
+      for (final reminder in active) {
+        if (reminder.utcOffsetMinutes == newOffsetMinutes) {
+          continue;
+        }
+        final delta = Duration(
+          minutes: newOffsetMinutes - reminder.utcOffsetMinutes,
+        );
+        final updatedRule =
+            reminder.timezoneAnchor == TimezoneAnchor.wallClock &&
+                reminder.scheduleRule?.endAt != null
+            ? reminder.scheduleRule!.copyWith(
+                endAt: reminder.scheduleRule!.endAt!.subtract(delta),
+              )
+            : reminder.scheduleRule;
+        final updated = reminder.timezoneAnchor == TimezoneAnchor.wallClock
+            ? reminder.copyWith(
+                scheduledAt: reminder.scheduledAt.subtract(delta),
+                nextOccurrenceAt: reminder.nextOccurrenceAt?.subtract(delta),
+                scheduleRule: updatedRule,
+                utcOffsetMinutes: newOffsetMinutes,
+                updatedAt: _clock.now(),
+              )
+            : reminder.copyWith(
+                utcOffsetMinutes: newOffsetMinutes,
+                updatedAt: _clock.now(),
+              );
+
+        await _repository.save(updated);
+        if (reminder.timezoneAnchor == TimezoneAnchor.wallClock &&
+            (updated.state == ReminderState.scheduled ||
+                updated.nextOccurrenceAt != null ||
+                updated.nextNagAt != null)) {
+          await _schedulePlatformTrigger(updated);
+        }
+        changed = true;
       }
-      final delta = Duration(
-        minutes: newOffsetMinutes - reminder.utcOffsetMinutes,
-      );
-      final updatedRule =
-          reminder.timezoneAnchor == TimezoneAnchor.wallClock &&
-              reminder.scheduleRule?.endAt != null
-          ? reminder.scheduleRule!.copyWith(
-              endAt: reminder.scheduleRule!.endAt!.subtract(delta),
-            )
-          : reminder.scheduleRule;
-      final updated = reminder.timezoneAnchor == TimezoneAnchor.wallClock
-          ? reminder.copyWith(
-              scheduledAt: reminder.scheduledAt.subtract(delta),
-              nextOccurrenceAt: reminder.nextOccurrenceAt?.subtract(delta),
-              scheduleRule: updatedRule,
-              utcOffsetMinutes: newOffsetMinutes,
-              updatedAt: _clock.now(),
-            )
-          : reminder.copyWith(
-              utcOffsetMinutes: newOffsetMinutes,
-              updatedAt: _clock.now(),
-            );
 
-      await _repository.save(updated);
-      if (reminder.timezoneAnchor == TimezoneAnchor.wallClock &&
-          (updated.state == ReminderState.scheduled ||
-              updated.nextOccurrenceAt != null ||
-              updated.nextNagAt != null)) {
-        await _schedulePlatformTrigger(updated);
+      if (changed) {
+        await _reloadTimeline();
+        notifyListeners();
       }
-      changed = true;
-    }
-
-    if (changed) {
-      await _reloadTimeline();
-      notifyListeners();
-    }
+    });
   }
 
   DateTime? _computeNagAfterEdit(
@@ -997,7 +1146,9 @@ class ReminderCoordinator extends ChangeNotifier {
 
       if (nextAwake == null) {
         await _persistCompleted(
-          reminder.copyWith(scheduleRule: rule.copyWith(issuedOccurrences: issued)),
+          reminder.copyWith(
+            scheduleRule: rule.copyWith(issuedOccurrences: issued),
+          ),
           now,
         );
       } else {
@@ -1177,7 +1328,9 @@ class ReminderCoordinator extends ChangeNotifier {
         final updated = reminder.copyWith(
           nextOccurrenceAt: progression.nextFutureSlot,
           clearNextOccurrenceAt: progression.nextFutureSlot == null,
-          scheduleRule: rule.copyWith(issuedOccurrences: progression.issuedCount),
+          scheduleRule: rule.copyWith(
+            issuedOccurrences: progression.issuedCount,
+          ),
           updatedAt: now,
         );
         await _repository.save(updated);
@@ -1433,6 +1586,7 @@ class ReminderCoordinator extends ChangeNotifier {
     Reminder reminder, {
     required bool silent,
   }) async {
+    _presentedIdsRecorder?.add(reminder.id);
     final payload = _buildDuePayload(reminder, silent: silent);
     if (reminder.sticky) {
       await _platformBridge.showStickyNotification(payload);

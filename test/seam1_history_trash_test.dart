@@ -14,119 +14,116 @@ import 'seam1_one_shot_reminder_test.dart'
 void main() {
   sqfliteFfiInit();
 
-  test(
-    'Archive rejects non-active states and stops triggers/nags/Sticky while keeping Occurrences; Delete hides Occurrences from History until Restore; periodic and startup maintenance removes >=7d Trash',
-    () async {
-      final db = await AppDatabase.openForTesting(databaseFactoryFfi);
-      addTearDown(db.close);
+  test('Archive rejects non-active states and stops triggers/nags/Sticky while keeping Occurrences; Delete hides Occurrences from History until Restore; periodic and startup maintenance removes >=7d Trash', () async {
+    final db = await AppDatabase.openForTesting(databaseFactoryFfi);
+    addTearDown(db.close);
 
-      final clock = FakeClock(DateTime(2026, 11, 29, 9, 0));
-      final bridge = RecordingPlatformBridge();
-      final repo = SqliteReminderRepository(db);
-      final coordinator = ReminderCoordinator(
-        repository: repo,
-        clock: clock,
-        platformBridge: bridge,
-      );
-      await coordinator.initialize();
+    final clock = FakeClock(DateTime(2026, 11, 29, 9, 0));
+    final bridge = RecordingPlatformBridge();
+    final repo = SqliteReminderRepository(db);
+    final coordinator = ReminderCoordinator(
+      repository: repo,
+      clock: clock,
+      platformBridge: bridge,
+    );
+    await coordinator.initialize();
 
-      // Completed Countdown enters History automatically.
-      final countdown = await coordinator.createCountdownReminder(
-        const CountdownReminderInput(
-          title: 'steep tea',
-          offset: Duration(minutes: 5),
+    // Completed Countdown enters History automatically.
+    final countdown = await coordinator.createCountdownReminder(
+      const CountdownReminderInput(
+        title: 'steep tea',
+        offset: Duration(minutes: 5),
+      ),
+    );
+    clock.advance(const Duration(minutes: 5));
+    await coordinator.fireDueReminders();
+    await coordinator.completeReminder(countdown.id);
+    await expectLater(
+      () => coordinator.archiveReminder(countdown.id),
+      throwsStateError,
+    );
+
+    // Recurring schedule completes 1 Occurrence, fires 2nd Due+Sticky+Alarm+Nag, then Delete+Undo.
+    final rec = await coordinator.createRecurringSchedule(
+      RecurringScheduleInput(
+        title: 'stretch break',
+        firstTriggerAt: DateTime(2026, 11, 29, 10, 0),
+        rule: const ScheduleRule(
+          intervalValue: 1,
+          intervalUnit: IntervalUnit.hours,
         ),
-      );
-      clock.advance(const Duration(minutes: 5));
-      await coordinator.fireDueReminders();
-      await coordinator.completeReminder(countdown.id);
-      await expectLater(
-        () => coordinator.archiveReminder(countdown.id),
-        throwsStateError,
-      );
+        alertMode: AlertMode.alarm,
+        sticky: true,
+        followUpNag: const FollowUpNagConfig(intervalMinutes: 10),
+      ),
+    );
+    clock.setNow(DateTime(2026, 11, 29, 10, 0));
+    await coordinator.fireDueReminders();
+    await coordinator.completeReminder(rec.id);
 
-      // Recurring schedule completes 1 Occurrence, fires 2nd Due+Sticky+Alarm+Nag, then Delete+Undo.
-      final rec = await coordinator.createRecurringSchedule(
-        RecurringScheduleInput(
-          title: 'stretch break',
-          firstTriggerAt: DateTime(2026, 11, 29, 10, 0),
-          rule: const ScheduleRule(
-            intervalValue: 1,
-            intervalUnit: IntervalUnit.hours,
-          ),
-          alertMode: AlertMode.alarm,
-          sticky: true,
-          followUpNag: const FollowUpNagConfig(intervalMinutes: 10),
-        ),
-      );
-      clock.setNow(DateTime(2026, 11, 29, 10, 0));
-      await coordinator.fireDueReminders();
-      await coordinator.completeReminder(rec.id);
+    clock.setNow(DateTime(2026, 11, 29, 11, 0));
+    await coordinator.fireDueReminders();
+    expect(coordinator.dueReminders.single.id, rec.id);
 
-      clock.setNow(DateTime(2026, 11, 29, 11, 0));
-      await coordinator.fireDueReminders();
-      expect(coordinator.dueReminders.single.id, rec.id);
+    // Deleting Due reminder hides its Occurrences from History and stops nags/Sticky/Alarm.
+    await coordinator.deleteReminder(rec.id);
+    expect(coordinator.dueReminders, isEmpty);
+    expect((await coordinator.loadHistory()).completedOccurrences, isEmpty);
+    expect(bridge.stoppedAlarmIds, contains(rec.id));
+    expect(bridge.canceledNotificationIds, contains(rec.id));
 
-      // Deleting Due reminder hides its Occurrences from History and stops nags/Sticky/Alarm.
-      await coordinator.deleteReminder(rec.id);
-      expect(coordinator.dueReminders, isEmpty);
-      expect((await coordinator.loadHistory()).completedOccurrences, isEmpty);
-      expect(bridge.stoppedAlarmIds, contains(rec.id));
-      expect(bridge.canceledNotificationIds, contains(rec.id));
+    // Restoring Due reminder re-presents Sticky+Alarm, restores Occurrences in History, and resumes Follow-Up Nag.
+    final restoredDue = await coordinator.restoreReminder(rec.id);
+    expect(restoredDue?.state, ReminderState.due);
+    expect((await coordinator.loadHistory()).completedOccurrences.length, 1);
+    expect(bridge.shownStickyNotifications.length, 3);
+    expect(bridge.startedAlarmIds.length, 3);
 
-      // Restoring Due reminder re-presents Sticky+Alarm, restores Occurrences in History, and resumes Follow-Up Nag.
-      final restoredDue = await coordinator.restoreReminder(rec.id);
-      expect(restoredDue?.state, ReminderState.due);
-      expect((await coordinator.loadHistory()).completedOccurrences.length, 1);
-      expect(bridge.shownStickyNotifications.length, 3);
-      expect(bridge.startedAlarmIds.length, 3);
+    // Double-calling restore is idempotent and does not corrupt state.
+    final secondRestore = await coordinator.restoreReminder(rec.id);
+    expect(secondRestore?.state, ReminderState.due);
 
-      // Double-calling restore is idempotent and does not corrupt state.
-      final secondRestore = await coordinator.restoreReminder(rec.id);
-      expect(secondRestore?.state, ReminderState.due);
+    // Follow-Up Nag still fires 10 minutes after restore.
+    clock.advance(const Duration(minutes: 10));
+    await coordinator.fireDueReminders();
+    expect(bridge.sentFollowUpNags.single.reminderId, rec.id);
 
-      // Follow-Up Nag still fires 10 minutes after restore.
-      clock.advance(const Duration(minutes: 10));
-      await coordinator.fireDueReminders();
-      expect(bridge.sentFollowUpNags.single.reminderId, rec.id);
+    // Archive stops triggers/nags/Sticky while keeping Occurrences and History.
+    final archived = await coordinator.archiveReminder(rec.id);
+    expect(archived.state, ReminderState.archived);
+    expect(coordinator.dueReminders, isEmpty);
+    expect(coordinator.recurringSchedules, isEmpty);
 
-      // Archive stops triggers/nags/Sticky while keeping Occurrences and History.
-      final archived = await coordinator.archiveReminder(rec.id);
-      expect(archived.state, ReminderState.archived);
-      expect(coordinator.dueReminders, isEmpty);
-      expect(coordinator.recurringSchedules, isEmpty);
+    final history = await coordinator.loadHistory();
+    expect(
+      history.archivedOrCompletedReminders.map((r) => r.id),
+      containsAll([countdown.id, rec.id]),
+    );
+    expect(history.completedOccurrences.length, 1);
 
-      final history = await coordinator.loadHistory();
-      expect(
-        history.archivedOrCompletedReminders.map((r) => r.id),
-        containsAll([countdown.id, rec.id]),
-      );
-      expect(history.completedOccurrences.length, 1);
+    // Delete item; verify <7d stays in Trash across maintenance, >=7d is removed via initialize/periodic maintenance.
+    final oneShot = await coordinator.createOneShotReminder(
+      OneShotReminderInput(
+        title: 'call bank',
+        triggerAt: DateTime(2026, 12, 10, 14, 0),
+      ),
+    );
+    await coordinator.deleteReminder(oneShot.id);
 
-      // Delete item; verify <7d stays in Trash across maintenance, >=7d is removed via initialize/periodic maintenance.
-      final oneShot = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'call bank',
-          triggerAt: DateTime(2026, 12, 10, 14, 0),
-        ),
-      );
-      await coordinator.deleteReminder(oneShot.id);
+    clock.advance(const Duration(days: 6, hours: 23));
+    await coordinator.runPeriodicMaintenance();
+    expect((await coordinator.loadTrash()).single.id, oneShot.id);
 
-      clock.advance(const Duration(days: 6, hours: 23));
-      await coordinator.runPeriodicMaintenance();
-      expect((await coordinator.loadTrash()).single.id, oneShot.id);
-
-      clock.advance(const Duration(hours: 1));
-      final reloaded = ReminderCoordinator(
-        repository: repo,
-        clock: clock,
-        platformBridge: bridge,
-      );
-      await reloaded.initialize();
-      expect(await reloaded.loadTrash(), isEmpty);
-      expect(await repo.findById(oneShot.id), isNull);
-    },
-  );
+    clock.advance(const Duration(hours: 1));
+    final reloaded = ReminderCoordinator(
+      repository: repo,
+      clock: clock,
+      platformBridge: bridge,
+    );
+    await reloaded.initialize();
+    expect(await reloaded.loadTrash(), isEmpty);
+    expect(await repo.findById(oneShot.id), isNull);
+  });
 
   testWidgets(
     'UI supports Delete with Undo snackbar, Archive, unified chronological History timeline, and Trash Restore/Delete Forever',

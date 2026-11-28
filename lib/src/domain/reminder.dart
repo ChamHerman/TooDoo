@@ -72,15 +72,26 @@ enum TimezoneAnchor {
 
 /// Bundled configuration for optional repeat-until-resolved [Follow-Up Nag]s.
 class FollowUpNagConfig {
-  const FollowUpNagConfig({
-    required this.intervalMinutes,
-    this.maxCount = defaultMaxCount,
-  });
+  const FollowUpNagConfig({required this.intervalMinutes, int? maxCount})
+    : maxCount = maxCount ?? defaultMaxCount,
+      isMaxCountDefaulted = maxCount == null;
 
   static const int defaultMaxCount = 10;
 
   final int intervalMinutes;
   final int maxCount;
+  final bool isMaxCountDefaulted;
+
+  /// Returns a resolved config using [fallbackMaxCount] when omitted.
+  FollowUpNagConfig withDefaultMaxCount(int fallbackMaxCount) {
+    if (!isMaxCountDefaulted) {
+      return this;
+    }
+    return FollowUpNagConfig(
+      intervalMinutes: intervalMinutes,
+      maxCount: fallbackMaxCount,
+    );
+  }
 
   /// Validates that interval and max count are positive integers.
   void validate() {
@@ -227,7 +238,10 @@ class Reminder {
   /// Remaining whole days before permanent deletion when in [ReminderState.deleted].
   int trashDaysRemaining(DateTime now) {
     final deleted = deletedAt ?? updatedAt;
-    final elapsedDays = now.difference(deleted).inDays.clamp(0, trashRetentionDays);
+    final elapsedDays = now
+        .difference(deleted)
+        .inDays
+        .clamp(0, trashRetentionDays);
     return trashRetentionDays - elapsedDays;
   }
 
