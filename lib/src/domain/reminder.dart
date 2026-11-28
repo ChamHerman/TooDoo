@@ -206,6 +206,8 @@ class Reminder {
   final DateTime createdAt;
   final DateTime updatedAt;
 
+  static const int trashRetentionDays = 7;
+
   /// Effective next trigger timestamp accounting for an active snooze or nag.
   DateTime get nextTriggerAt {
     if (state == ReminderState.snoozed && snoozedUntil != null) {
@@ -220,6 +222,13 @@ class Reminder {
       return nextOccurrenceAt ?? nextNagAt ?? scheduledAt;
     }
     return scheduledAt;
+  }
+
+  /// Remaining whole days before permanent deletion when in [ReminderState.deleted].
+  int trashDaysRemaining(DateTime now) {
+    final deleted = deletedAt ?? updatedAt;
+    final elapsedDays = now.difference(deleted).inDays.clamp(0, trashRetentionDays);
+    return trashRetentionDays - elapsedDays;
   }
 
   /// Returns a copy with specified fields updated.

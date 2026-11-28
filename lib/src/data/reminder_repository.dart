@@ -122,12 +122,16 @@ class SqliteReminderRepository {
     return rows.map(Occurrence.fromSqlMap).toList();
   }
 
-  /// Lists all resolved [Occurrence] records newest-first for History display.
+  /// Lists resolved [Occurrence] records whose parent [Reminder] is not Deleted, newest first.
   Future<List<Occurrence>> listResolvedOccurrences() async {
-    final rows = await _db.query(
-      'occurrences',
-      where: 'resolved_at IS NOT NULL',
-      orderBy: 'resolved_at DESC',
+    final rows = await _db.rawQuery(
+      '''
+      SELECT o.* FROM occurrences o
+      INNER JOIN reminders r ON o.reminder_id = r.id
+      WHERE o.resolved_at IS NOT NULL AND r.state != ?
+      ORDER BY o.resolved_at DESC
+      ''',
+      [ReminderState.deleted.storageKey],
     );
     return rows.map(Occurrence.fromSqlMap).toList();
   }
@@ -159,8 +163,8 @@ class SqliteReminderRepository {
     });
   }
 
-  /// Permanently purges `Deleted` reminders whose `deleted_at` is at or before [cutoff].
-  Future<int> purgeDeletedAtOrBefore(DateTime cutoff) async {
+  /// Permanently removes `Deleted` reminders whose `deleted_at` is at or before [cutoff].
+  Future<int> deleteExpiredSince(DateTime cutoff) async {
     final rows = await _db.query(
       'reminders',
       columns: ['id'],

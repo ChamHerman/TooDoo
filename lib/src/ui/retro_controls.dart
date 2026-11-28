@@ -2,6 +2,53 @@ import 'package:flutter/material.dart';
 
 import 'toodoo_theme.dart';
 
+/// Shared low-glare hairline surface card container.
+class RetroSurfaceCard extends StatelessWidget {
+  const RetroSurfaceCard({
+    super.key,
+    required this.child,
+    this.padding = const EdgeInsets.all(14),
+    this.borderColor = TooDooColors.border,
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+  final Color borderColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: TooDooColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: borderColor),
+      ),
+      padding: padding,
+      child: child,
+    );
+  }
+}
+
+/// Shared low-glare snackbar presenter.
+void showRetroSnackBar(
+  BuildContext context,
+  String message, {
+  SnackBarAction? action,
+}) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        backgroundColor: TooDooColors.surfaceElevated,
+        content: Text(
+          message,
+          style: const TextStyle(color: TooDooColors.textPrimary),
+        ),
+        action: action,
+      ),
+    );
+}
+
 /// Shared low-glare hairline toggle pill used across forms and filters.
 class RetroTogglePill extends StatelessWidget {
   const RetroTogglePill({

@@ -6,7 +6,8 @@ import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
-/// Displays resolved History (Completed, Archived, Occurrences) and 7-day Trash.
+/// Displays one chronological History timeline (Completed, Archived, Occurrences)
+/// and a separate 7-day Trash view for Deleted Reminders.
 class HistoryTrashScreen extends StatefulWidget {
   const HistoryTrashScreen({super.key, required this.coordinator});
 
@@ -19,41 +20,45 @@ class HistoryTrashScreen extends StatefulWidget {
 class _HistoryTrashScreenState extends State<HistoryTrashScreen> {
   bool _showingTrash = false;
   HistorySnapshot? _history;
-  List<Reminder> _trash = const [];
+  List<Reminder> _deletedReminders = const [];
   bool _loading = true;
 
   @override
   void initState() {
     super.initState();
+    widget.coordinator.addListener(_onCoordinatorChanged);
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    widget.coordinator.removeListener(_onCoordinatorChanged);
+    super.dispose();
+  }
+
+  void _onCoordinatorChanged() {
     _reload();
   }
 
   Future<void> _reload() async {
     final history = await widget.coordinator.loadHistory();
-    final trash = await widget.coordinator.loadTrash();
+    final deleted = await widget.coordinator.loadTrash();
     if (!mounted) {
       return;
     }
     setState(() {
       _history = history;
-      _trash = trash;
+      _deletedReminders = deleted;
       _loading = false;
     });
   }
 
-  Future<void> _moveToTrash(Reminder reminder) async {
-    await widget.coordinator.deleteReminder(reminder.id);
-    await _reload();
-  }
-
   Future<void> _restore(Reminder reminder) async {
     await widget.coordinator.restoreReminder(reminder.id);
-    await _reload();
   }
 
-  Future<void> _purge(Reminder reminder) async {
+  Future<void> _deleteForever(Reminder reminder) async {
     await widget.coordinator.permanentlyDeleteReminder(reminder.id);
-    await _reload();
   }
 
   @override
@@ -96,7 +101,7 @@ class _HistoryTrashScreenState extends State<HistoryTrashScreen> {
                 Expanded(
                   child: RetroTogglePill(
                     key: const Key('trash_tab'),
-                    label: 'Trash (${_trash.length})',
+                    label: 'Trash (${_deletedReminders.length})',
                     selected: _showingTrash,
                     activeColor: TooDooColors.urgencyCoral,
                     onTap: () => setState(() => _showingTrash = true),
@@ -119,9 +124,33 @@ class _HistoryTrashScreenState extends State<HistoryTrashScreen> {
 
   Widget _buildHistoryList(Color accent) {
     final history = _history;
-    if (history == null ||
-        (history.archivedOrCompletedReminders.isEmpty &&
-            history.completedOccurrences.isEmpty)) {
+    if (history == null) {
+      return const SizedBox.shrink();
+    }
+    final entries = <_TimelineEntry>[
+      for (final r in history.archivedOrCompletedReminders)
+        _TimelineEntry(
+          title: r.title,
+          badge: r.state == ReminderState.archived ? 'ARCHIVED' : 'COMPLETED',
+          badgeColor: r.state == ReminderState.archived
+              ? TooDooColors.textMuted
+              : accent,
+          timestamp: r.updatedAt,
+        ),
+      for (final occ in history.completedOccurrences)
+        _TimelineEntry(
+          title:
+              history.titlesByReminderId[occ.reminderId] ??
+              'Recurring Schedule',
+          badge: occ.missedCount > 1
+              ? 'OCCURRENCE ×${occ.missedCount}'
+              : 'OCCURRENCE',
+          badgeColor: accent,
+          timestamp: occ.resolvedAt ?? occ.firedAt,
+        ),
+    ]..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+
+    if (entries.isEmpty) {
       return Center(
         child: Text(
           'NO HISTORY YET',
@@ -132,59 +161,54 @@ class _HistoryTrashScreenState extends State<HistoryTrashScreen> {
       );
     }
 
-    return ListView(
+    return ListView.separated(
       padding: const EdgeInsets.all(16),
-      children: [
-        for (final reminder in history.archivedOrCompletedReminders) ...[
-          _HistoryRowCard(
-            title: reminder.title,
-            badge: reminder.state == ReminderState.archived
-                ? 'ARCHIVED'
-                : 'COMPLETED',
-            badgeColor: reminder.state == ReminderState.archived
-                ? TooDooColors.textMuted
-                : accent,
-            timestamp: formatDateTimeStamp(reminder.updatedAt),
-            trailing: IconButton(
-              key: Key('history_delete_${reminder.id}'),
-              icon: const Icon(Icons.delete_outline, size: 18),
-              color: TooDooColors.textMuted,
-              onPressed: () => _moveToTrash(reminder),
-            ),
+      itemCount: entries.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (_, index) {
+        final entry = entries[index];
+        return RetroSurfaceCard(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                entry.title,
+                style: const TextStyle(
+                  color: TooDooColors.textPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Text(
+                    entry.badge,
+                    style: TooDooTheme.monoNumeric.copyWith(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: entry.badgeColor,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    formatDateTimeStamp(entry.timestamp),
+                    style: TooDooTheme.monoNumeric.copyWith(
+                      fontSize: 11,
+                      color: TooDooColors.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
-          const SizedBox(height: 8),
-        ],
-        if (history.completedOccurrences.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Text(
-            'RECURRING OCCURRENCES',
-            style: TooDooTheme.monoNumeric.copyWith(
-              fontSize: 11,
-              color: TooDooColors.textMuted,
-              letterSpacing: 1.2,
-            ),
-          ),
-          const SizedBox(height: 8),
-          for (final occ in history.completedOccurrences) ...[
-            _HistoryRowCard(
-              title:
-                  history.titlesByReminderId[occ.reminderId] ??
-                  'Recurring Schedule',
-              badge: occ.missedCount > 1
-                  ? 'OCCURRENCE ×${occ.missedCount}'
-                  : 'OCCURRENCE',
-              badgeColor: accent,
-              timestamp: formatDateTimeStamp(occ.resolvedAt ?? occ.firedAt),
-            ),
-            const SizedBox(height: 8),
-          ],
-        ],
-      ],
+        );
+      },
     );
   }
 
   Widget _buildTrashList() {
-    if (_trash.isEmpty) {
+    if (_deletedReminders.isEmpty) {
       return Center(
         child: Text(
           'TRASH IS EMPTY',
@@ -197,20 +221,12 @@ class _HistoryTrashScreenState extends State<HistoryTrashScreen> {
     final now = widget.coordinator.currentTime;
     return ListView.separated(
       padding: const EdgeInsets.all(16),
-      itemCount: _trash.length,
+      itemCount: _deletedReminders.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (_, index) {
-        final reminder = _trash[index];
-        final deletedAt = reminder.deletedAt ?? reminder.updatedAt;
-        final daysLeft =
-            7 - now.difference(deletedAt).inDays.clamp(0, 7);
-        return Container(
-          decoration: BoxDecoration(
-            color: TooDooColors.surface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: TooDooColors.border),
-          ),
-          padding: const EdgeInsets.all(14),
+        final reminder = _deletedReminders[index];
+        final daysLeft = reminder.trashDaysRemaining(now);
+        return RetroSurfaceCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -245,8 +261,8 @@ class _HistoryTrashScreenState extends State<HistoryTrashScreen> {
                   ),
                   const SizedBox(width: 8),
                   TextButton(
-                    key: Key('trash_purge_${reminder.id}'),
-                    onPressed: () => _purge(reminder),
+                    key: Key('trash_delete_forever_${reminder.id}'),
+                    onPressed: () => _deleteForever(reminder),
                     child: const Text(
                       'Delete Forever',
                       style: TextStyle(color: TooDooColors.urgencyCoral),
@@ -262,70 +278,16 @@ class _HistoryTrashScreenState extends State<HistoryTrashScreen> {
   }
 }
 
-class _HistoryRowCard extends StatelessWidget {
-  const _HistoryRowCard({
+class _TimelineEntry {
+  const _TimelineEntry({
     required this.title,
     required this.badge,
     required this.badgeColor,
     required this.timestamp,
-    this.trailing,
   });
 
   final String title;
   final String badge;
   final Color badgeColor;
-  final String timestamp;
-  final Widget? trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: TooDooColors.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: TooDooColors.border),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    color: TooDooColors.textPrimary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    Text(
-                      badge,
-                      style: TooDooTheme.monoNumeric.copyWith(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: badgeColor,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Text(
-                      timestamp,
-                      style: TooDooTheme.monoNumeric.copyWith(
-                        fontSize: 11,
-                        color: TooDooColors.textMuted,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          ?trailing,
-        ],
-      ),
-    );
-  }
+  final DateTime timestamp;
 }

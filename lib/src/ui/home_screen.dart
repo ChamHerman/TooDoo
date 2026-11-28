@@ -8,6 +8,7 @@ import 'alarm_queue_card.dart';
 import 'history_trash_screen.dart';
 import 'quick_create_sheet.dart';
 import 'quiet_hours_sheet.dart';
+import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
@@ -48,7 +49,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshDueAndCountdown() async {
-    await widget.coordinator.fireDueReminders();
+    await widget.coordinator.runPeriodicMaintenance();
     if (mounted) {
       setState(() {});
     }
@@ -77,22 +78,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (!context.mounted) {
         return;
       }
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            backgroundColor: TooDooColors.surfaceElevated,
-            content: Text(
-              'Moved "${existing.title}" to Trash',
-              style: const TextStyle(color: TooDooColors.textPrimary),
-            ),
-            action: SnackBarAction(
-              label: 'Undo',
-              textColor: Theme.of(context).colorScheme.primary,
-              onPressed: () => widget.coordinator.restoreReminder(existing.id),
-            ),
-          ),
-        );
+      showRetroSnackBar(
+        context,
+        'Moved "${existing.title}" to Trash',
+        action: SnackBarAction(
+          label: 'Undo',
+          textColor: Theme.of(context).colorScheme.primary,
+          onPressed: () => widget.coordinator.restoreReminder(existing.id),
+        ),
+      );
     }
   }
 
@@ -130,17 +124,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _showPendingFeatureNotice(BuildContext context, String featureName) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          backgroundColor: TooDooColors.surfaceElevated,
-          content: Text(
-            '$featureName will be enabled in a follow-up ticket.',
-            style: const TextStyle(color: TooDooColors.textPrimary),
-          ),
-        ),
-      );
+    showRetroSnackBar(
+      context,
+      '$featureName will be enabled in a follow-up ticket.',
+    );
   }
 
   List<Widget> _buildReminderSection({

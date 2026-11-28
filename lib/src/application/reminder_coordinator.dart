@@ -79,13 +79,19 @@ class ReminderCoordinator extends ChangeNotifier {
       .where((r) => r.kind == ReminderKind.recurring)
       .toList(growable: false);
 
-  /// Loads persisted reminders & Quiet Hours, purges expired Trash, and fires due triggers.
+  /// Loads persisted reminders & Quiet Hours, cleans up expired Trash, and fires due triggers.
   Future<void> initialize() async {
     _quietHours = await _repository.loadQuietHours();
-    await purgeExpiredTrash();
+    await cleanupExpiredDeletedReminders();
     await _reloadTimeline();
     await fireDueReminders();
     notifyListeners();
+  }
+
+  /// Runs periodic tick maintenance: triggers due reminders and removes >=7-day Trash.
+  Future<void> runPeriodicMaintenance() async {
+    await cleanupExpiredDeletedReminders();
+    await fireDueReminders();
   }
 
   /// Updates global [QuietHoursConfig] and persists it in SQLite.
@@ -340,11 +346,9 @@ class ReminderCoordinator extends ChangeNotifier {
     return _saveUpdatedReminder(updated, now);
   }
 
-  /// Evaluates scheduled, snoozed, coalescing, and Follow-Up Nag triggers,
-  /// and purges expired Trash items older than 7 days.
+  /// Evaluates scheduled, snoozed, coalescing, and Follow-Up Nag triggers.
   Future<void> fireDueReminders() async {
     final now = _clock.now();
-    await purgeExpiredTrash();
     final candidates = await _repository.listByStates([
       ReminderState.scheduled,
       ReminderState.snoozed,
@@ -458,27 +462,23 @@ class ReminderCoordinator extends ChangeNotifier {
     return completed;
   }
 
-  /// Manually retires a [Reminder] without marking it Completed, halting
-  /// triggers, Follow-Up Nags, and Sticky alerts while preserving History.
+  /// Manually retires a Scheduled, Due, or Snoozed [Reminder] without marking it
+  /// Completed, halting triggers and alerts while preserving History.
   Future<Reminder> archiveReminder(String id) async {
     final existing = await _requireReminder(id);
+    if (existing.state != ReminderState.scheduled &&
+        existing.state != ReminderState.due &&
+        existing.state != ReminderState.snoozed) {
+      throw StateError(
+        'Only Scheduled, Due, or Snoozed reminders can be Archived',
+      );
+    }
     final now = _clock.now();
-    final archived = existing.copyWith(
-      state: ReminderState.archived,
-      clearSnoozedUntil: true,
-      clearNextOccurrenceAt: true,
-      missedCount: 0,
-      nagsSentCount: 0,
-      clearNextNagAt: true,
-      alarmRinging: false,
-      updatedAt: now,
-    );
+    final archived = _resetRuntimeAlerts(existing, ReminderState.archived, now)
+        .copyWith(clearSnoozedUntil: true, clearNextOccurrenceAt: true, missedCount: 0);
 
     await _repository.save(archived);
-    await _platformBridge.cancelTrigger(id);
-    await _clearNotificationsAndAudio(id);
-    await _reloadTimeline();
-    notifyListeners();
+    await _cancelAlertsAndReload(id);
     return archived;
   }
 
@@ -489,33 +489,36 @@ class ReminderCoordinator extends ChangeNotifier {
     final priorState = existing.state == ReminderState.deleted
         ? (existing.preDeleteState ?? ReminderState.scheduled)
         : existing.state;
-    final deleted = existing.copyWith(
-      state: ReminderState.deleted,
-      deletedAt: now,
-      preDeleteState: priorState,
-      nagsSentCount: 0,
-      clearNextNagAt: true,
-      alarmRinging: false,
-      updatedAt: now,
-    );
+    final deleted = _resetRuntimeAlerts(existing, ReminderState.deleted, now)
+        .copyWith(deletedAt: now, preDeleteState: priorState);
 
     await _repository.save(deleted);
-    await _platformBridge.cancelTrigger(id);
-    await _clearNotificationsAndAudio(id);
-    await _reloadTimeline();
-    notifyListeners();
+    await _cancelAlertsAndReload(id);
     return deleted;
   }
 
-  /// Restores a Deleted [Reminder] to its state prior to deletion.
-  Future<Reminder> restoreReminder(String id) async {
-    final existing = await _requireReminder(id);
+  /// Restores a Deleted [Reminder] to its prior state; no-ops if no longer Deleted.
+  Future<Reminder?> restoreReminder(String id) async {
+    final existing = await _repository.findById(id);
+    if (existing == null || existing.state != ReminderState.deleted) {
+      return existing;
+    }
     final now = _clock.now();
     final restoredState = existing.preDeleteState ?? ReminderState.scheduled;
+    final restoredNagAt = restoredState == ReminderState.due
+        ? _computeInitialNextNagAt(
+            nagConfig: existing.followUpNag,
+            now: now,
+            inQuietHours: _quietHours.isActiveAt(now),
+          )
+        : null;
+
     final restored = existing.copyWith(
       state: restoredState,
       clearDeletedAt: true,
       clearPreDeleteState: true,
+      nextNagAt: restoredNagAt,
+      clearNextNagAt: restoredNagAt == null,
       alarmRinging:
           restoredState == ReminderState.due &&
           existing.alertMode == AlertMode.alarm &&
@@ -536,25 +539,27 @@ class ReminderCoordinator extends ChangeNotifier {
         restored,
         silent: _isSilentDelivery(restored.alertMode, now),
       );
+      if (restored.nextOccurrenceAt != null || restored.nextNagAt != null) {
+        await _schedulePlatformTrigger(restored);
+      }
     }
     await _reloadTimeline();
     notifyListeners();
-    return (await _repository.findById(id)) ?? restored;
+    return await _repository.findById(id) ?? restored;
   }
 
-  /// Permanently removes a [Reminder] from local SQLite storage.
+  /// Permanently deletes a [Reminder] from local SQLite storage.
   Future<void> permanentlyDeleteReminder(String id) async {
-    await _platformBridge.cancelTrigger(id);
-    await _clearNotificationsAndAudio(id);
     await _repository.deletePermanently(id);
-    await _reloadTimeline();
-    notifyListeners();
+    await _cancelAlertsAndReload(id);
   }
 
-  /// Purges Deleted [Reminder] records whose retention exceeded 7 days.
-  Future<int> purgeExpiredTrash() async {
-    final cutoff = _clock.now().subtract(const Duration(days: 7));
-    return _repository.purgeDeletedAtOrBefore(cutoff);
+  /// Permanently removes Deleted [Reminder] records older than 7 days.
+  Future<int> cleanupExpiredDeletedReminders() async {
+    final cutoff = _clock.now().subtract(
+      const Duration(days: Reminder.trashRetentionDays),
+    );
+    return _repository.deleteExpiredSince(cutoff);
   }
 
   /// Loads Completed and Archived reminders alongside resolved Occurrences.
@@ -579,14 +584,35 @@ class ReminderCoordinator extends ChangeNotifier {
 
   /// Loads Deleted [Reminder] items in Trash sorted newest-deleted first.
   Future<List<Reminder>> loadTrash() async {
-    final trashed = List<Reminder>.of(
+    final deletedItems = List<Reminder>.of(
       await _repository.listByStates([ReminderState.deleted]),
     )..sort((a, b) {
         final bTime = b.deletedAt ?? b.updatedAt;
         final aTime = a.deletedAt ?? a.updatedAt;
         return bTime.compareTo(aTime);
       });
-    return trashed;
+    return deletedItems;
+  }
+
+  Reminder _resetRuntimeAlerts(
+    Reminder reminder,
+    ReminderState targetState,
+    DateTime now,
+  ) {
+    return reminder.copyWith(
+      state: targetState,
+      nagsSentCount: 0,
+      clearNextNagAt: true,
+      alarmRinging: false,
+      updatedAt: now,
+    );
+  }
+
+  Future<void> _cancelAlertsAndReload(String id) async {
+    await _platformBridge.cancelTrigger(id);
+    await _clearNotificationsAndAudio(id);
+    await _reloadTimeline();
+    notifyListeners();
   }
 
   /// Recomputes `wall_clock` triggers when the device timezone offset changes.
