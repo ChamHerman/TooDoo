@@ -3,7 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 /// Opens and migrates the app-private TooDoo SQLite database.
 class AppDatabase {
-  static const int currentVersion = 1;
+  static const int currentVersion = 2;
   static const String defaultFileName = 'toodoo.db';
 
   /// Opens the persistent on-device SQLite database.
@@ -14,6 +14,7 @@ class AppDatabase {
       dbPath,
       version: currentVersion,
       onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
     );
   }
 
@@ -27,6 +28,7 @@ class AppDatabase {
       options: OpenDatabaseOptions(
         version: currentVersion,
         onCreate: _onCreate,
+        onUpgrade: _onUpgrade,
       ),
     );
   }
@@ -43,12 +45,72 @@ class AppDatabase {
         sticky INTEGER NOT NULL,
         scheduled_at INTEGER NOT NULL,
         snoozed_until INTEGER,
+        timezone_anchor TEXT NOT NULL DEFAULT 'wall_clock',
+        utc_offset_minutes INTEGER NOT NULL DEFAULT 0,
+        missed_count INTEGER NOT NULL DEFAULT 0,
+        has_next_occurrence INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )
     ''');
     await db.execute(
       'CREATE INDEX idx_reminders_state_scheduled ON reminders (state, scheduled_at)',
+    );
+    await _createV2Tables(db);
+  }
+
+  static Future<void> _onUpgrade(
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) async {
+    if (oldVersion < 2) {
+      await db.execute(
+        "ALTER TABLE reminders ADD COLUMN timezone_anchor TEXT NOT NULL DEFAULT 'wall_clock'",
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN utc_offset_minutes INTEGER NOT NULL DEFAULT 0',
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN missed_count INTEGER NOT NULL DEFAULT 0',
+      );
+      await db.execute(
+        'ALTER TABLE reminders ADD COLUMN has_next_occurrence INTEGER NOT NULL DEFAULT 1',
+      );
+      await _createV2Tables(db);
+    }
+  }
+
+  static Future<void> _createV2Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE schedule_rules (
+        reminder_id TEXT PRIMARY KEY,
+        interval_value INTEGER NOT NULL,
+        interval_unit TEXT NOT NULL,
+        anchor_mode TEXT NOT NULL,
+        active_hours_start INTEGER,
+        active_hours_end INTEGER,
+        weekdays_mask INTEGER,
+        end_at INTEGER,
+        max_occurrences INTEGER,
+        completed_occurrences INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (reminder_id) REFERENCES reminders(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE occurrences (
+        id TEXT PRIMARY KEY,
+        reminder_id TEXT NOT NULL,
+        scheduled_for INTEGER NOT NULL,
+        fired_at INTEGER NOT NULL,
+        resolved_at INTEGER,
+        resolution TEXT,
+        missed_count INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (reminder_id) REFERENCES reminders(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX idx_occurrences_reminder ON occurrences (reminder_id, fired_at)',
     );
   }
 }

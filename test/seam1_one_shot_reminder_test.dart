@@ -7,15 +7,31 @@ import 'package:toodoo/src/domain/platform_contracts.dart';
 import 'package:toodoo/src/domain/reminder.dart';
 
 class FakeClock implements Clock {
-  FakeClock(this._now, {this.timeZoneId = 'Asia/Kuala_Lumpur'});
+  FakeClock(
+    DateTime initialNow, {
+    String timeZoneId = 'Asia/Kuala_Lumpur',
+    Duration utcOffset = const Duration(hours: 8),
+  }) : this._withOffset(initialNow, timeZoneId, utcOffset);
+
+  FakeClock._withOffset(this._now, this.timeZoneId, this._utcOffset);
 
   DateTime _now;
 
   @override
-  final String timeZoneId;
+  String timeZoneId;
+
+  Duration _utcOffset;
+
+  @override
+  Duration get utcOffset => _utcOffset;
 
   @override
   DateTime now() => _now;
+
+  @override
+  DateTime toWallClock(DateTime value) {
+    return value.toUtc().add(_utcOffset);
+  }
 
   void advance(Duration duration) {
     _now = _now.add(duration);
@@ -23,6 +39,11 @@ class FakeClock implements Clock {
 
   void setNow(DateTime next) {
     _now = next;
+  }
+
+  void setTimeZone(String nextTimeZoneId, Duration nextOffset) {
+    timeZoneId = nextTimeZoneId;
+    _utcOffset = nextOffset;
   }
 }
 

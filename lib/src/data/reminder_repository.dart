@@ -1,23 +1,39 @@
 import 'package:sqflite/sqflite.dart';
 
 import '../domain/reminder.dart';
+import '../domain/schedule_rule.dart';
 
-/// Local SQLite repository for persisting and querying [Reminder] records.
+/// Local SQLite repository for persisting [Reminder], [ScheduleRule], and [Occurrence] records.
 class SqliteReminderRepository {
   const SqliteReminderRepository(this._db);
 
   final Database _db;
 
-  /// Inserts or replaces [reminder] in SQLite.
+  /// Inserts or replaces [reminder] and its optional [ScheduleRule] in SQLite.
   Future<void> save(Reminder reminder) async {
-    await _db.insert(
-      'reminders',
-      reminder.toSqlMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _db.transaction((txn) async {
+      await txn.insert(
+        'reminders',
+        reminder.toSqlMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      if (reminder.scheduleRule != null) {
+        await txn.insert(
+          'schedule_rules',
+          reminder.scheduleRule!.toSqlMap(reminder.id),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      } else {
+        await txn.delete(
+          'schedule_rules',
+          where: 'reminder_id = ?',
+          whereArgs: [reminder.id],
+        );
+      }
+    });
   }
 
-  /// Fetches a single [Reminder] by [id], or null if not found.
+  /// Fetches a single [Reminder] (with [ScheduleRule] if recurring) by [id].
   Future<Reminder?> findById(String id) async {
     final rows = await _db.query(
       'reminders',
@@ -28,7 +44,8 @@ class SqliteReminderRepository {
     if (rows.isEmpty) {
       return null;
     }
-    return Reminder.fromSqlMap(rows.first);
+    final rule = await _findRule(id);
+    return Reminder.fromSqlMap(rows.first, scheduleRule: rule);
   }
 
   /// Returns reminders matching any of [states], ordered by next trigger time.
@@ -43,6 +60,70 @@ class SqliteReminderRepository {
       whereArgs: states.map((s) => s.storageKey).toList(),
       orderBy: 'COALESCE(snoozed_until, scheduled_at) ASC, created_at ASC',
     );
-    return rows.map(Reminder.fromSqlMap).toList();
+    if (rows.isEmpty) {
+      return const [];
+    }
+
+    final ruleRows = await _db.query('schedule_rules');
+    final rulesById = <String, ScheduleRule>{
+      for (final row in ruleRows)
+        row['reminder_id']! as String: ScheduleRule.fromSqlMap(row),
+    };
+    return rows
+        .map(
+          (row) => Reminder.fromSqlMap(
+            row,
+            scheduleRule: rulesById[row['id']! as String],
+          ),
+        )
+        .toList();
+  }
+
+  /// Persists or updates an [Occurrence] record.
+  Future<void> saveOccurrence(Occurrence occurrence) async {
+    await _db.insert(
+      'occurrences',
+      occurrence.toSqlMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Returns the currently unresolved [Occurrence] for [reminderId], if any.
+  Future<Occurrence?> findOpenOccurrence(String reminderId) async {
+    final rows = await _db.query(
+      'occurrences',
+      where: 'reminder_id = ? AND resolved_at IS NULL',
+      whereArgs: [reminderId],
+      orderBy: 'fired_at DESC',
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    return Occurrence.fromSqlMap(rows.first);
+  }
+
+  /// Lists all [Occurrence] records for [reminderId] ordered oldest-first.
+  Future<List<Occurrence>> listOccurrences(String reminderId) async {
+    final rows = await _db.query(
+      'occurrences',
+      where: 'reminder_id = ?',
+      whereArgs: [reminderId],
+      orderBy: 'fired_at ASC',
+    );
+    return rows.map(Occurrence.fromSqlMap).toList();
+  }
+
+  Future<ScheduleRule?> _findRule(String reminderId) async {
+    final ruleRows = await _db.query(
+      'schedule_rules',
+      where: 'reminder_id = ?',
+      whereArgs: [reminderId],
+      limit: 1,
+    );
+    if (ruleRows.isEmpty) {
+      return null;
+    }
+    return ScheduleRule.fromSqlMap(ruleRows.first);
   }
 }

@@ -1,3 +1,5 @@
+import 'schedule_rule.dart';
+
 T _enumByStorageKey<T>(
   List<T> values,
   String Function(T) storageKeyOf,
@@ -12,7 +14,9 @@ T _enumByStorageKey<T>(
 
 /// Trigger type of a [Reminder].
 enum ReminderKind {
-  oneShotDatetime('one_shot_datetime');
+  oneShotDatetime('one_shot_datetime'),
+  countdown('countdown'),
+  recurring('recurring');
 
   const ReminderKind(this.storageKey);
 
@@ -50,6 +54,19 @@ enum AlertMode {
       _enumByStorageKey(values, (v) => v.storageKey, value, 'AlertMode');
 }
 
+/// How trigger timestamps react when the device changes timezone.
+enum TimezoneAnchor {
+  wallClock('wall_clock'),
+  utcInstant('utc_instant');
+
+  const TimezoneAnchor(this.storageKey);
+
+  final String storageKey;
+
+  static TimezoneAnchor fromStorageKey(String value) =>
+      _enumByStorageKey(values, (v) => v.storageKey, value, 'TimezoneAnchor');
+}
+
 /// Input bundle for creating or editing a one-shot exact-datetime [Reminder].
 class OneShotReminderInput {
   const OneShotReminderInput({
@@ -58,6 +75,7 @@ class OneShotReminderInput {
     required this.triggerAt,
     this.alertMode = AlertMode.normal,
     this.sticky = false,
+    this.timezoneAnchor = TimezoneAnchor.wallClock,
   });
 
   final String title;
@@ -65,6 +83,45 @@ class OneShotReminderInput {
   final DateTime triggerAt;
   final AlertMode alertMode;
   final bool sticky;
+  final TimezoneAnchor timezoneAnchor;
+}
+
+/// Input bundle for creating or editing a relative [Countdown] [Reminder].
+class CountdownReminderInput {
+  const CountdownReminderInput({
+    required this.title,
+    this.notes,
+    required this.offset,
+    this.alertMode = AlertMode.normal,
+    this.sticky = false,
+  });
+
+  final String title;
+  final String? notes;
+  final Duration offset;
+  final AlertMode alertMode;
+  final bool sticky;
+}
+
+/// Input bundle for creating or editing a [Recurring Schedule] [Reminder].
+class RecurringReminderInput {
+  const RecurringReminderInput({
+    required this.title,
+    this.notes,
+    required this.firstTriggerAt,
+    required this.rule,
+    this.alertMode = AlertMode.normal,
+    this.sticky = false,
+    this.timezoneAnchor = TimezoneAnchor.wallClock,
+  });
+
+  final String title;
+  final String? notes;
+  final DateTime firstTriggerAt;
+  final ScheduleRule rule;
+  final AlertMode alertMode;
+  final bool sticky;
+  final TimezoneAnchor timezoneAnchor;
 }
 
 /// Core domain record representing a user-defined prompt and trigger rule.
@@ -79,6 +136,11 @@ class Reminder {
     required this.sticky,
     required this.scheduledAt,
     this.snoozedUntil,
+    this.timezoneAnchor = TimezoneAnchor.wallClock,
+    this.utcOffsetMinutes = 0,
+    this.missedCount = 0,
+    this.hasNextOccurrence = true,
+    this.scheduleRule,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -92,6 +154,11 @@ class Reminder {
   final bool sticky;
   final DateTime scheduledAt;
   final DateTime? snoozedUntil;
+  final TimezoneAnchor timezoneAnchor;
+  final int utcOffsetMinutes;
+  final int missedCount;
+  final bool hasNextOccurrence;
+  final ScheduleRule? scheduleRule;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -115,6 +182,12 @@ class Reminder {
     DateTime? scheduledAt,
     DateTime? snoozedUntil,
     bool clearSnoozedUntil = false,
+    TimezoneAnchor? timezoneAnchor,
+    int? utcOffsetMinutes,
+    int? missedCount,
+    bool? hasNextOccurrence,
+    ScheduleRule? scheduleRule,
+    bool clearScheduleRule = false,
     DateTime? updatedAt,
   }) {
     return Reminder(
@@ -129,6 +202,13 @@ class Reminder {
       snoozedUntil: clearSnoozedUntil
           ? null
           : (snoozedUntil ?? this.snoozedUntil),
+      timezoneAnchor: timezoneAnchor ?? this.timezoneAnchor,
+      utcOffsetMinutes: utcOffsetMinutes ?? this.utcOffsetMinutes,
+      missedCount: missedCount ?? this.missedCount,
+      hasNextOccurrence: hasNextOccurrence ?? this.hasNextOccurrence,
+      scheduleRule: clearScheduleRule
+          ? null
+          : (scheduleRule ?? this.scheduleRule),
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -146,14 +226,22 @@ class Reminder {
       'sticky': sticky ? 1 : 0,
       'scheduled_at': scheduledAt.millisecondsSinceEpoch,
       'snoozed_until': snoozedUntil?.millisecondsSinceEpoch,
+      'timezone_anchor': timezoneAnchor.storageKey,
+      'utc_offset_minutes': utcOffsetMinutes,
+      'missed_count': missedCount,
+      'has_next_occurrence': hasNextOccurrence ? 1 : 0,
       'created_at': createdAt.millisecondsSinceEpoch,
       'updated_at': updatedAt.millisecondsSinceEpoch,
     };
   }
 
-  /// Reconstructs a [Reminder] from a SQLite row map.
-  factory Reminder.fromSqlMap(Map<String, Object?> map) {
+  /// Reconstructs a [Reminder] from a SQLite row map plus optional [scheduleRule].
+  factory Reminder.fromSqlMap(
+    Map<String, Object?> map, {
+    ScheduleRule? scheduleRule,
+  }) {
     final snoozedMillis = map['snoozed_until'] as int?;
+    final rawAnchor = map['timezone_anchor'] as String?;
     return Reminder(
       id: map['id']! as String,
       title: map['title']! as String,
@@ -168,6 +256,13 @@ class Reminder {
       snoozedUntil: snoozedMillis == null
           ? null
           : DateTime.fromMillisecondsSinceEpoch(snoozedMillis),
+      timezoneAnchor: rawAnchor == null
+          ? TimezoneAnchor.wallClock
+          : TimezoneAnchor.fromStorageKey(rawAnchor),
+      utcOffsetMinutes: (map['utc_offset_minutes'] as int?) ?? 0,
+      missedCount: (map['missed_count'] as int?) ?? 0,
+      hasNextOccurrence: ((map['has_next_occurrence'] as int?) ?? 1) == 1,
+      scheduleRule: scheduleRule,
       createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at']! as int),
       updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at']! as int),
     );

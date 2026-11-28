@@ -4,6 +4,10 @@ import 'reminder.dart';
 abstract interface class Clock {
   DateTime now();
   String get timeZoneId;
+  Duration get utcOffset;
+
+  /// Converts an instant [value] into wall-clock components in the current zone.
+  DateTime toWallClock(DateTime value);
 }
 
 /// Production wall-clock implementation backed by the device OS clock.
@@ -15,6 +19,12 @@ class SystemClock implements Clock {
 
   @override
   String get timeZoneId => DateTime.now().timeZoneName;
+
+  @override
+  Duration get utcOffset => DateTime.now().timeZoneOffset;
+
+  @override
+  DateTime toWallClock(DateTime value) => value.toLocal();
 }
 
 /// Payload requesting an exact or fallback OS trigger registration.
@@ -39,12 +49,14 @@ class DueNotificationPayload {
     required this.title,
     required this.alertMode,
     required this.sticky,
+    this.missedCount = 1,
   });
 
   final String reminderId;
   final String title;
   final AlertMode alertMode;
   final bool sticky;
+  final int missedCount;
 }
 
 /// Bridge to native OS alarm and notification APIs.
