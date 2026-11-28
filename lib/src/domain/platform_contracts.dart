@@ -17,24 +17,6 @@ class SystemClock implements Clock {
   String get timeZoneId => DateTime.now().timeZoneName;
 }
 
-/// Permissions or battery conditions that degrade reliable delivery.
-enum HealthCheckIssue {
-  notificationsDenied,
-  exactAlarmsDenied,
-  batteryOptimizationActive,
-}
-
-/// Aggregated device permission and battery optimization health status.
-class HealthCheckStatus {
-  const HealthCheckStatus(this.issues);
-
-  const HealthCheckStatus.healthy() : issues = const [];
-
-  final List<HealthCheckIssue> issues;
-
-  bool get isHealthy => issues.isEmpty;
-}
-
 /// Payload requesting an exact or fallback OS trigger registration.
 class PlatformTriggerRequest {
   const PlatformTriggerRequest({
@@ -50,36 +32,30 @@ class PlatformTriggerRequest {
   final bool sticky;
 }
 
-/// Notification metadata sent to native OS presentation APIs.
-class StickyNotificationPayload {
-  const StickyNotificationPayload({
+/// Notification metadata sent to native OS presentation APIs when Due.
+class DueNotificationPayload {
+  const DueNotificationPayload({
     required this.reminderId,
     required this.title,
     required this.alertMode,
     required this.sticky,
-    this.missedCount = 1,
-    this.maskOnLockScreen = false,
   });
 
   final String reminderId;
   final String title;
   final AlertMode alertMode;
   final bool sticky;
-  final int missedCount;
-  final bool maskOnLockScreen;
 }
 
-/// Bridge to native OS alarm, notification, and health-check APIs.
+/// Bridge to native OS alarm and notification APIs.
 abstract interface class PlatformBridge {
   Future<void> scheduleTrigger(PlatformTriggerRequest request);
   Future<void> cancelTrigger(String reminderId);
-  Future<void> showNormalNotification(StickyNotificationPayload payload);
-  Future<void> showStickyNotification(StickyNotificationPayload payload);
+  Future<void> showNormalNotification(DueNotificationPayload payload);
+  Future<void> showStickyNotification(DueNotificationPayload payload);
   Future<void> cancelNotification(String reminderId);
-  Future<void> startAlarmAlert(StickyNotificationPayload payload);
+  Future<void> startAlarmAlert(DueNotificationPayload payload);
   Future<void> stopAlarmAlert(String reminderId);
-  Future<HealthCheckStatus> getHealthCheckStatus();
-  Future<void> openHealthCheckSetting(HealthCheckIssue issue);
 }
 
 /// Default no-op platform bridge used before native Android channels attach.
@@ -93,27 +69,19 @@ class NoopPlatformBridge implements PlatformBridge {
   Future<void> cancelTrigger(String reminderId) async {}
 
   @override
-  Future<void> showNormalNotification(StickyNotificationPayload payload) async {}
+  Future<void> showNormalNotification(DueNotificationPayload payload) async {}
 
   @override
-  Future<void> showStickyNotification(StickyNotificationPayload payload) async {}
+  Future<void> showStickyNotification(DueNotificationPayload payload) async {}
 
   @override
   Future<void> cancelNotification(String reminderId) async {}
 
   @override
-  Future<void> startAlarmAlert(StickyNotificationPayload payload) async {}
+  Future<void> startAlarmAlert(DueNotificationPayload payload) async {}
 
   @override
   Future<void> stopAlarmAlert(String reminderId) async {}
-
-  @override
-  Future<HealthCheckStatus> getHealthCheckStatus() async {
-    return const HealthCheckStatus.healthy();
-  }
-
-  @override
-  Future<void> openHealthCheckSetting(HealthCheckIssue issue) async {}
 }
 
 /// Hardware-backed secure storage contract for BYOK credentials.

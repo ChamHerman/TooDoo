@@ -35,11 +35,11 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     final existing = widget.existing;
     _titleController = TextEditingController(text: existing?.title ?? '');
     _notesController = TextEditingController(text: existing?.notes ?? '');
-    final defaultTime = widget.coordinator.clock.now().add(
+    final defaultTime = widget.coordinator.currentTime.add(
       const Duration(hours: 1),
     );
     _selectedDateTime =
-        existing?.scheduledAt ??
+        existing?.nextTriggerAt ??
         DateTime(
           defaultTime.year,
           defaultTime.month,
@@ -59,11 +59,12 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   }
 
   Future<void> _pickDate() async {
-    final now = widget.coordinator.clock.now();
+    final now = widget.coordinator.currentTime;
+    final earliest = _selectedDateTime.isBefore(now) ? _selectedDateTime : now;
     final picked = await showDatePicker(
       context: context,
       initialDate: _selectedDateTime,
-      firstDate: DateTime(now.year - 1),
+      firstDate: DateTime(earliest.year, earliest.month, earliest.day),
       lastDate: DateTime(now.year + 10),
     );
     if (picked == null || !mounted) {
@@ -77,6 +78,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
         _selectedDateTime.hour,
         _selectedDateTime.minute,
       );
+      _validationError = null;
     });
   }
 
@@ -96,6 +98,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
         picked.hour,
         picked.minute,
       );
+      _validationError = null;
     });
   }
 
@@ -105,28 +108,33 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       setState(() => _validationError = 'Enter a reminder title');
       return;
     }
+
+    final existing = widget.existing;
+    final now = widget.coordinator.currentTime;
+    final allowsPastDue = existing?.state == ReminderState.due;
+    if (!allowsPastDue && !_selectedDateTime.isAfter(now)) {
+      setState(() => _validationError = 'Choose a future date and time');
+      return;
+    }
+
     setState(() {
       _validationError = null;
       _saving = true;
     });
 
-    final existing = widget.existing;
+    final input = OneShotReminderInput(
+      title: title,
+      notes: _notesController.text,
+      triggerAt: _selectedDateTime,
+      alertMode: _alertMode,
+      sticky: _sticky,
+    );
     if (existing == null) {
-      await widget.coordinator.createOneShotReminder(
-        title: title,
-        notes: _notesController.text,
-        triggerAt: _selectedDateTime,
-        alertMode: _alertMode,
-        sticky: _sticky,
-      );
+      await widget.coordinator.createOneShotReminder(input);
     } else {
       await widget.coordinator.updateOneShotReminder(
         id: existing.id,
-        title: title,
-        notes: _notesController.text,
-        triggerAt: _selectedDateTime,
-        alertMode: _alertMode,
-        sticky: _sticky,
+        input: input,
       );
     }
 
@@ -166,6 +174,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                   ),
                 ),
                 Text(
+                  key: const Key('quick_create_timestamp_label'),
                   formatDateTimeStamp(_selectedDateTime),
                   style: TooDooTheme.monoNumeric.copyWith(
                     fontSize: 12,

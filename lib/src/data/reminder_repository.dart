@@ -31,7 +31,7 @@ class SqliteReminderRepository {
     return Reminder.fromSqlMap(rows.first);
   }
 
-  /// Returns reminders matching any of [states], ordered by upcoming trigger.
+  /// Returns reminders matching any of [states], ordered by next trigger time.
   Future<List<Reminder>> listByStates(List<ReminderState> states) async {
     if (states.isEmpty) {
       return const [];

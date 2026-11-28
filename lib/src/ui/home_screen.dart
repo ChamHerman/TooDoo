@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../application/reminder_coordinator.dart';
@@ -7,10 +9,47 @@ import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
 /// Primary single-timeline screen displaying Due, Scheduled, and thumb controls.
-class HomeScreen extends StatelessWidget {
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.coordinator});
 
   final ReminderCoordinator coordinator;
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+  Timer? _tickTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _tickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      _refreshDueAndCountdown();
+    });
+  }
+
+  @override
+  void dispose() {
+    _tickTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshDueAndCountdown();
+    }
+  }
+
+  Future<void> _refreshDueAndCountdown() async {
+    await widget.coordinator.fireDueReminders();
+    if (mounted) {
+      setState(() {});
+    }
+  }
 
   void _openQuickCreate(BuildContext context, {Reminder? existing}) {
     showModalBottomSheet<void>(
@@ -18,7 +57,7 @@ class HomeScreen extends StatelessWidget {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => QuickCreateSheet(
-        coordinator: coordinator,
+        coordinator: widget.coordinator,
         existing: existing,
       ),
     );
@@ -33,7 +72,10 @@ class HomeScreen extends StatelessWidget {
       builder: (_) => const _CustomSnoozeDialog(),
     );
     if (minutes != null) {
-      await coordinator.snoozeReminder(reminder.id, Duration(minutes: minutes));
+      await widget.coordinator.snoozeReminder(
+        reminder.id,
+        Duration(minutes: minutes),
+      );
     }
   }
 
@@ -51,8 +93,57 @@ class HomeScreen extends StatelessWidget {
       );
   }
 
+  List<Widget> _buildReminderSection({
+    required BuildContext context,
+    required Key headerKey,
+    required String title,
+    required Color accentColor,
+    required List<Reminder> reminders,
+    required DateTime now,
+    required bool includeDueActions,
+  }) {
+    if (reminders.isEmpty) {
+      return const [];
+    }
+    return [
+      _SectionHeader(
+        key: headerKey,
+        title: '$title (${reminders.length})',
+        accentColor: accentColor,
+      ),
+      const SizedBox(height: 8),
+      for (final reminder in reminders) ...[
+        _ReminderCard(
+          reminder: reminder,
+          now: now,
+          onTap: () => _openQuickCreate(context, existing: reminder),
+          onComplete: includeDueActions
+              ? () => widget.coordinator.completeReminder(reminder.id)
+              : null,
+          onSnooze15m: includeDueActions
+              ? () => widget.coordinator.snoozeReminder(
+                  reminder.id,
+                  const Duration(minutes: 15),
+                )
+              : null,
+          onSnooze1h: includeDueActions
+              ? () => widget.coordinator.snoozeReminder(
+                  reminder.id,
+                  const Duration(hours: 1),
+                )
+              : null,
+          onCustomSnooze: includeDueActions
+              ? () => _promptCustomSnooze(context, reminder)
+              : null,
+        ),
+        const SizedBox(height: 10),
+      ],
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
+    final coordinator = widget.coordinator;
     return Scaffold(
       backgroundColor: TooDooColors.canvas,
       appBar: AppBar(
@@ -72,7 +163,7 @@ class HomeScreen extends StatelessWidget {
             ListenableBuilder(
               listenable: coordinator,
               builder: (_, _) => Text(
-                formatDateTimeStamp(coordinator.clock.now()),
+                formatDateTimeStamp(coordinator.currentTime),
                 style: TooDooTheme.monoNumeric.copyWith(
                   fontSize: 12,
                   color: TooDooColors.textMuted,
@@ -94,7 +185,7 @@ class HomeScreen extends StatelessWidget {
           if (due.isEmpty && scheduled.isEmpty) {
             return Center(
               child: Text(
-                'NO ACTIVE REMINDERS',
+                'NO REMINDERS YET',
                 style: TooDooTheme.monoNumeric.copyWith(
                   fontSize: 13,
                   letterSpacing: 1.4,
@@ -104,53 +195,30 @@ class HomeScreen extends StatelessWidget {
             );
           }
 
+          final now = coordinator.currentTime;
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
             children: [
-              if (due.isNotEmpty) ...[
-                _SectionHeader(
-                  key: const Key('due_section_header'),
-                  title: 'DUE (${due.length})',
-                  accentColor: TooDooColors.urgencyCoral,
-                ),
+              ..._buildReminderSection(
+                context: context,
+                headerKey: const Key('due_section_header'),
+                title: 'DUE',
+                accentColor: TooDooColors.urgencyCoral,
+                reminders: due,
+                now: now,
+                includeDueActions: true,
+              ),
+              if (due.isNotEmpty && scheduled.isNotEmpty)
                 const SizedBox(height: 8),
-                for (final reminder in due) ...[
-                  _ReminderCard(
-                    reminder: reminder,
-                    now: coordinator.clock.now(),
-                    onTap: () => _openQuickCreate(context, existing: reminder),
-                    onDone: () => coordinator.completeReminder(reminder.id),
-                    onSnooze15m: () => coordinator.snoozeReminder(
-                      reminder.id,
-                      const Duration(minutes: 15),
-                    ),
-                    onSnooze1h: () => coordinator.snoozeReminder(
-                      reminder.id,
-                      const Duration(hours: 1),
-                    ),
-                    onCustomSnooze: () =>
-                        _promptCustomSnooze(context, reminder),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-                const SizedBox(height: 8),
-              ],
-              if (scheduled.isNotEmpty) ...[
-                _SectionHeader(
-                  key: const Key('scheduled_section_header'),
-                  title: 'SCHEDULED (${scheduled.length})',
-                  accentColor: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(height: 8),
-                for (final reminder in scheduled) ...[
-                  _ReminderCard(
-                    reminder: reminder,
-                    now: coordinator.clock.now(),
-                    onTap: () => _openQuickCreate(context, existing: reminder),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-              ],
+              ..._buildReminderSection(
+                context: context,
+                headerKey: const Key('scheduled_section_header'),
+                title: 'SCHEDULED',
+                accentColor: Theme.of(context).colorScheme.primary,
+                reminders: scheduled,
+                now: now,
+                includeDueActions: false,
+              ),
             ],
           );
         },
@@ -194,7 +262,7 @@ class _ReminderCard extends StatelessWidget {
     required this.reminder,
     required this.now,
     required this.onTap,
-    this.onDone,
+    this.onComplete,
     this.onSnooze15m,
     this.onSnooze1h,
     this.onCustomSnooze,
@@ -203,7 +271,7 @@ class _ReminderCard extends StatelessWidget {
   final Reminder reminder;
   final DateTime now;
   final VoidCallback onTap;
-  final VoidCallback? onDone;
+  final VoidCallback? onComplete;
   final VoidCallback? onSnooze15m;
   final VoidCallback? onSnooze1h;
   final VoidCallback? onCustomSnooze;
@@ -241,7 +309,7 @@ class _ReminderCard extends StatelessWidget {
                   ),
                 ),
                 if (reminder.alertMode == AlertMode.alarm)
-                  _TagBadge(
+                  const _TagBadge(
                     label: 'ALARM',
                     color: TooDooColors.urgencyCoral,
                   ),
@@ -288,7 +356,7 @@ class _ReminderCard extends StatelessWidget {
                 ),
               ],
             ),
-            if (isDue && onDone != null) ...[
+            if (isDue && onComplete != null) ...[
               const SizedBox(height: 12),
               Wrap(
                 spacing: 8,
@@ -299,7 +367,7 @@ class _ReminderCard extends StatelessWidget {
                     label: 'Done',
                     color: accent,
                     filled: true,
-                    onTap: onDone!,
+                    onTap: onComplete!,
                   ),
                   _ActionPill(
                     key: Key('snooze_15m_${reminder.id}'),

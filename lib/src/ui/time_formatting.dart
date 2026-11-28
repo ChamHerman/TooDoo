@@ -9,8 +9,8 @@ String formatDateTimeStamp(DateTime value) {
 String formatRelativeCountdown(DateTime from, DateTime target) {
   final diff = target.difference(from);
   if (diff.isNegative) {
-    final overdue = from.difference(target);
-    return 'due ${_compactDuration(overdue)} ago';
+    final elapsed = from.difference(target);
+    return 'due ${_compactDuration(elapsed)} ago';
   }
   if (diff.inSeconds < 60) {
     return 'in <1m';

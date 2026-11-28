@@ -12,41 +12,30 @@ class ReminderCoordinator extends ChangeNotifier {
     required SqliteReminderRepository repository,
     required Clock clock,
     required PlatformBridge platformBridge,
-    required SecureStorage secureStorage,
-  }) : this._internal(
-          repository,
-          clock,
-          platformBridge,
-          secureStorage,
-        );
+  }) : this._internal(repository, clock, platformBridge);
 
   ReminderCoordinator._internal(
     this._repository,
     this._clock,
     this._platformBridge,
-    this._secureStorage,
   );
 
   final SqliteReminderRepository _repository;
   final Clock _clock;
   final PlatformBridge _platformBridge;
-  final SecureStorage _secureStorage;
 
-  List<Reminder> _activeReminders = const [];
+  List<Reminder> _timelineReminders = const [];
 
-  /// Read-only clock exposed for UI countdown formatting.
-  Clock get clock => _clock;
-
-  /// Secure storage reference exposed to settings/assistant layers.
-  SecureStorage get secureStorage => _secureStorage;
+  /// Current local timestamp from [Clock].
+  DateTime get currentTime => _clock.now();
 
   /// Reminders currently awaiting resolution (`Due`).
-  List<Reminder> get dueReminders => _activeReminders
+  List<Reminder> get dueReminders => _timelineReminders
       .where((r) => r.state == ReminderState.due)
       .toList(growable: false);
 
-  /// Upcoming active reminders (`Scheduled` or `Snoozed`).
-  List<Reminder> get scheduledReminders => _activeReminders
+  /// Scheduled or snoozed reminders waiting for their next trigger time.
+  List<Reminder> get scheduledReminders => _timelineReminders
       .where(
         (r) =>
             r.state == ReminderState.scheduled ||
@@ -54,91 +43,83 @@ class ReminderCoordinator extends ChangeNotifier {
       )
       .toList(growable: false);
 
-  /// Loads persisted active reminders from SQLite.
+  /// Loads persisted reminders from SQLite and fires any already elapsed ones.
   Future<void> initialize() async {
-    await _reloadActive();
+    await _reloadTimeline();
+    await fireDueReminders();
     notifyListeners();
   }
 
   /// Creates and schedules a one-shot exact-datetime [Reminder].
-  Future<Reminder> createOneShotReminder({
-    required String title,
-    String? notes,
-    required DateTime triggerAt,
-    AlertMode alertMode = AlertMode.normal,
-    bool sticky = false,
-  }) async {
-    final trimmedTitle = title.trim();
-    if (trimmedTitle.isEmpty) {
-      throw ArgumentError('Reminder title must not be empty');
-    }
-    final normalizedNotes = _normalizeOptionalText(notes);
+  Future<Reminder> createOneShotReminder(OneShotReminderInput input) async {
+    final trimmedTitle = _validateTitle(input.title);
     final now = _clock.now();
+    if (!input.triggerAt.isAfter(now)) {
+      throw ArgumentError('Reminder trigger time must be in the future');
+    }
+
     final reminder = Reminder(
       id: generateUuidV4(),
       title: trimmedTitle,
-      notes: normalizedNotes,
+      notes: _normalizeOptionalText(input.notes),
       kind: ReminderKind.oneShotDatetime,
       state: ReminderState.scheduled,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: triggerAt,
+      alertMode: input.alertMode,
+      sticky: input.sticky,
+      scheduledAt: input.triggerAt,
       createdAt: now,
       updatedAt: now,
     );
 
     await _repository.save(reminder);
     await _schedulePlatformTrigger(reminder);
-    await _reloadActive();
+    await _reloadTimeline();
     notifyListeners();
     return reminder;
   }
 
-  /// Updates an existing one-shot [Reminder] and re-syncs OS triggers/notifications.
+  /// Updates an existing one-shot [Reminder] and re-syncs OS triggers/alerts.
   Future<Reminder> updateOneShotReminder({
     required String id,
-    required String title,
-    String? notes,
-    required DateTime triggerAt,
-    required AlertMode alertMode,
-    required bool sticky,
+    required OneShotReminderInput input,
   }) async {
-    final existing = await _repository.findById(id);
-    if (existing == null) {
-      throw StateError('Reminder $id not found');
-    }
-    final trimmedTitle = title.trim();
-    if (trimmedTitle.isEmpty) {
-      throw ArgumentError('Reminder title must not be empty');
-    }
+    final existing = await _requireReminder(id);
+    final trimmedTitle = _validateTitle(input.title);
+    final normalizedNotes = _normalizeOptionalText(input.notes);
     final now = _clock.now();
-    final isFuture = triggerAt.isAfter(now);
-    final nextState = isFuture ? ReminderState.scheduled : existing.state;
+
+    final isFuture = input.triggerAt.isAfter(now);
+    if (!isFuture && existing.state != ReminderState.due) {
+      throw ArgumentError('Reminder trigger time must be in the future');
+    }
+
+    final nextState = isFuture ? ReminderState.scheduled : ReminderState.due;
     final updated = existing.copyWith(
       title: trimmedTitle,
-      notes: _normalizeOptionalText(notes),
-      clearNotes: _normalizeOptionalText(notes) == null,
-      alertMode: alertMode,
-      sticky: sticky,
-      scheduledAt: triggerAt,
+      notes: normalizedNotes,
+      clearNotes: normalizedNotes == null,
+      alertMode: input.alertMode,
+      sticky: input.sticky,
+      scheduledAt: input.triggerAt,
       state: nextState,
-      clearSnoozedUntil: isFuture,
+      clearSnoozedUntil: true,
       updatedAt: now,
     );
 
     await _repository.save(updated);
+    await _clearNotificationsAndAudio(id);
     if (updated.state == ReminderState.scheduled) {
-      await _clearNotificationsAndAudio(id);
       await _schedulePlatformTrigger(updated);
-    } else if (updated.state == ReminderState.due) {
+    } else {
+      await _platformBridge.cancelTrigger(id);
       await _presentDueAlert(updated);
     }
-    await _reloadActive();
+    await _reloadTimeline();
     notifyListeners();
     return updated;
   }
 
-  /// Evaluates all scheduled/snoozed reminders against [Clock.now] and fires due ones.
+  /// Evaluates scheduled/snoozed reminders against [Clock.now] and fires due ones.
   Future<void> fireDueReminders() async {
     final now = _clock.now();
     final candidates = await _repository.listByStates([
@@ -162,7 +143,7 @@ class ReminderCoordinator extends ChangeNotifier {
     }
 
     if (changed) {
-      await _reloadActive();
+      await _reloadTimeline();
       notifyListeners();
     }
   }
@@ -173,32 +154,25 @@ class ReminderCoordinator extends ChangeNotifier {
     if (duration <= Duration.zero) {
       throw ArgumentError('Snooze duration must be positive');
     }
-    final existing = await _repository.findById(id);
-    if (existing == null) {
-      throw StateError('Reminder $id not found');
-    }
+    final existing = await _requireReminder(id);
     final now = _clock.now();
-    final snoozedUntil = now.add(duration);
     final snoozed = existing.copyWith(
       state: ReminderState.snoozed,
-      snoozedUntil: snoozedUntil,
+      snoozedUntil: now.add(duration),
       updatedAt: now,
     );
 
     await _repository.save(snoozed);
     await _clearNotificationsAndAudio(id);
     await _schedulePlatformTrigger(snoozed);
-    await _reloadActive();
+    await _reloadTimeline();
     notifyListeners();
     return snoozed;
   }
 
-  /// Resolves a [Reminder] as Completed ("Done"), canceling triggers and Sticky alerts.
+  /// Marks a [Reminder] as Completed, canceling its OS trigger and Sticky alert.
   Future<Reminder> completeReminder(String id) async {
-    final existing = await _repository.findById(id);
-    if (existing == null) {
-      throw StateError('Reminder $id not found');
-    }
+    final existing = await _requireReminder(id);
     final now = _clock.now();
     final completed = existing.copyWith(
       state: ReminderState.completed,
@@ -209,13 +183,29 @@ class ReminderCoordinator extends ChangeNotifier {
     await _repository.save(completed);
     await _platformBridge.cancelTrigger(id);
     await _clearNotificationsAndAudio(id);
-    await _reloadActive();
+    await _reloadTimeline();
     notifyListeners();
     return completed;
   }
 
-  Future<void> _reloadActive() async {
-    _activeReminders = await _repository.listByStates([
+  Future<Reminder> _requireReminder(String id) async {
+    final existing = await _repository.findById(id);
+    if (existing == null) {
+      throw StateError('Reminder $id not found');
+    }
+    return existing;
+  }
+
+  String _validateTitle(String title) {
+    final trimmed = title.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('Reminder title must not be empty');
+    }
+    return trimmed;
+  }
+
+  Future<void> _reloadTimeline() async {
+    _timelineReminders = await _repository.listByStates([
       ReminderState.due,
       ReminderState.scheduled,
       ReminderState.snoozed,
@@ -234,7 +224,7 @@ class ReminderCoordinator extends ChangeNotifier {
   }
 
   Future<void> _presentDueAlert(Reminder reminder) async {
-    final payload = StickyNotificationPayload(
+    final payload = DueNotificationPayload(
       reminderId: reminder.id,
       title: reminder.title,
       alertMode: reminder.alertMode,

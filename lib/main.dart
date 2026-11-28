@@ -13,7 +13,6 @@ Future<void> main() async {
     repository: SqliteReminderRepository(database),
     clock: const SystemClock(),
     platformBridge: const NoopPlatformBridge(),
-    secureStorage: MemorySecureStorage(),
   );
   await coordinator.initialize();
   runApp(TooDooApp(coordinator: coordinator));

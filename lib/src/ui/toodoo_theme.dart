@@ -10,8 +10,6 @@ abstract final class TooDooColors {
   static const Color textMuted = Color(0xFF7E8591);
 
   static const Color amberAccent = Color(0xFFC89452);
-  static const Color sageAccent = Color(0xFF6BA882);
-  static const Color slateAccent = Color(0xFF6E95B8);
   static const Color urgencyCoral = Color(0xFFC46A6A);
 }
 

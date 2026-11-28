@@ -5,17 +5,23 @@ import 'package:toodoo/src/app.dart';
 import 'package:toodoo/src/application/reminder_coordinator.dart';
 import 'package:toodoo/src/data/app_database.dart';
 import 'package:toodoo/src/data/reminder_repository.dart';
-import 'package:toodoo/src/domain/platform_contracts.dart';
 import 'package:toodoo/src/domain/reminder.dart';
 import 'package:toodoo/src/ui/toodoo_theme.dart';
 
-import 'seam1_one_shot_reminder_test.dart' show FakeClock, RecordingPlatformBridge;
+import 'seam1_one_shot_reminder_test.dart'
+    show FakeClock, RecordingPlatformBridge;
 
 void main() {
   sqfliteFfiInit();
 
-  Future<({ReminderCoordinator coordinator, FakeClock clock, RecordingPlatformBridge bridge})>
-      pumpTooDooApp(WidgetTester tester, {DateTime? initialTime}) async {
+  Future<
+    ({
+      ReminderCoordinator coordinator,
+      FakeClock clock,
+      RecordingPlatformBridge bridge,
+    })
+  >
+  pumpTooDooApp(WidgetTester tester, {DateTime? initialTime}) async {
     final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
     addTearDown(db.close);
 
@@ -25,7 +31,6 @@ void main() {
       repository: SqliteReminderRepository(db),
       clock: clock,
       platformBridge: bridge,
-      secureStorage: MemorySecureStorage(),
     );
     await coordinator.initialize();
 
@@ -51,11 +56,11 @@ void main() {
   );
 
   testWidgets(
-    'user creates one-shot reminder in + sheet, fires it to Due, snoozes +15m, and completes via Done',
+    'user creates reminder with date/time picker, sees live Due transition on tick, snoozes +15m, and completes via Done',
     (tester) async {
       final env = await pumpTooDooApp(
         tester,
-        initialTime: DateTime(2026, 11, 30, 14, 0),
+        initialTime: DateTime(2026, 11, 29, 10, 0),
       );
 
       await tester.tap(find.byKey(const Key('thumb_add_button')));
@@ -69,6 +74,24 @@ void main() {
         find.byKey(const Key('quick_create_notes_field')),
         'finance counter',
       );
+
+      // Exercise Pick Date (select Nov 30) and Pick Time dialogs.
+      await tester.tap(find.byKey(const Key('pick_date_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('30'));
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('pick_time_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+
+      final stampLabel = tester.widget<Text>(
+        find.byKey(const Key('quick_create_timestamp_label')),
+      );
+      expect(stampLabel.data, '2026-11-30 11:00');
+
       await tester.tap(find.byKey(const Key('alert_mode_alarm_button')));
       await tester.tap(find.byKey(const Key('sticky_toggle_switch')));
       await tester.tap(find.byKey(const Key('quick_create_save_button')));
@@ -79,10 +102,10 @@ void main() {
       expect(env.coordinator.dueReminders, isEmpty);
       expect(env.bridge.shownStickyNotifications, isEmpty);
 
-      // Trigger reminder (default offset or chosen time: advance past scheduledAt).
+      // Advance clock and let HomeScreen's periodic timer fire it live.
       final scheduled = env.coordinator.scheduledReminders.single;
       env.clock.setNow(scheduled.scheduledAt);
-      await env.coordinator.fireDueReminders();
+      await tester.pump(const Duration(seconds: 30));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('due_section_header')), findsOneWidget);
@@ -94,12 +117,15 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(env.coordinator.dueReminders, isEmpty);
-      expect(env.coordinator.scheduledReminders.single.state, ReminderState.snoozed);
+      expect(
+        env.coordinator.scheduledReminders.single.state,
+        ReminderState.snoozed,
+      );
       expect(env.bridge.canceledNotificationIds, [scheduled.id]);
 
-      // Advance 15 minutes so snoozed reminder re-fires Due.
+      // Advance 15 minutes so snoozed reminder re-fires Due on tick.
       env.clock.advance(const Duration(minutes: 15));
-      await env.coordinator.fireDueReminders();
+      await tester.pump(const Duration(seconds: 30));
       await tester.pumpAndSettle();
 
       expect(env.coordinator.dueReminders.length, 1);
@@ -115,20 +141,36 @@ void main() {
   );
 
   testWidgets(
-    'tapping a scheduled reminder opens quick-edit sheet and saves updated title',
+    'editing a Snoozed reminder pre-fills snoozedUntil and saves updated fields',
     (tester) async {
-      final env = await pumpTooDooApp(tester);
+      final env = await pumpTooDooApp(
+        tester,
+        initialTime: DateTime(2026, 11, 29, 10, 0),
+      );
 
       final created = await env.coordinator.createOneShotReminder(
-        title: 'old title',
-        triggerAt: DateTime(2026, 11, 30, 15, 0),
-        alertMode: AlertMode.normal,
-        sticky: false,
+        OneShotReminderInput(
+          title: 'old title',
+          triggerAt: DateTime(2026, 11, 29, 11, 0),
+          alertMode: AlertMode.normal,
+          sticky: false,
+        ),
+      );
+      env.clock.setNow(DateTime(2026, 11, 29, 11, 0));
+      await env.coordinator.fireDueReminders();
+      await env.coordinator.snoozeReminder(
+        created.id,
+        const Duration(minutes: 30),
       );
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(Key('reminder_card_${created.id}')));
       await tester.pumpAndSettle();
+
+      final stampLabel = tester.widget<Text>(
+        find.byKey(const Key('quick_create_timestamp_label')),
+      );
+      expect(stampLabel.data, '2026-11-29 11:30');
 
       await tester.enterText(
         find.byKey(const Key('quick_create_title_field')),
@@ -143,7 +185,7 @@ void main() {
   );
 
   testWidgets(
-    'validates empty title and supports +1h and Custom snooze durations on Due cards',
+    'validates empty title and past date/time, and supports +1h and Custom snooze durations',
     (tester) async {
       final env = await pumpTooDooApp(
         tester,
@@ -156,14 +198,26 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Enter a reminder title'), findsOneWidget);
 
+      await tester.enterText(
+        find.byKey(const Key('quick_create_title_field')),
+        'submit report',
+      );
+      // Advance fake clock past default +1h so the chosen timestamp is in the past.
+      env.clock.advance(const Duration(hours: 2));
+      await tester.tap(find.byKey(const Key('quick_create_save_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Choose a future date and time'), findsOneWidget);
+
       await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
       final r = await env.coordinator.createOneShotReminder(
-        title: 'submit report',
-        triggerAt: DateTime(2026, 11, 30, 12, 5),
+        OneShotReminderInput(
+          title: 'submit report',
+          triggerAt: DateTime(2026, 11, 30, 14, 5),
+        ),
       );
-      env.clock.setNow(DateTime(2026, 11, 30, 12, 5));
+      env.clock.setNow(DateTime(2026, 11, 30, 14, 5));
       await env.coordinator.fireDueReminders();
       await tester.pumpAndSettle();
 
@@ -171,10 +225,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         env.coordinator.scheduledReminders.single.snoozedUntil,
-        DateTime(2026, 11, 30, 13, 5),
+        DateTime(2026, 11, 30, 15, 5),
       );
 
-      env.clock.setNow(DateTime(2026, 11, 30, 13, 5));
+      env.clock.setNow(DateTime(2026, 11, 30, 15, 5));
       await env.coordinator.fireDueReminders();
       await tester.pumpAndSettle();
 
@@ -189,7 +243,7 @@ void main() {
 
       expect(
         env.coordinator.scheduledReminders.single.snoozedUntil,
-        DateTime(2026, 11, 30, 13, 50),
+        DateTime(2026, 11, 30, 15, 50),
       );
     },
   );

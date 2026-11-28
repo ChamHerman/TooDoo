@@ -1,19 +1,25 @@
+T _enumByStorageKey<T>(
+  List<T> values,
+  String Function(T) storageKeyOf,
+  String raw,
+  String typeName,
+) {
+  return values.firstWhere(
+    (value) => storageKeyOf(value) == raw,
+    orElse: () => throw ArgumentError('Unknown $typeName: $raw'),
+  );
+}
+
 /// Trigger type of a [Reminder].
 enum ReminderKind {
-  oneShotDatetime('one_shot_datetime'),
-  countdown('countdown'),
-  recurring('recurring');
+  oneShotDatetime('one_shot_datetime');
 
   const ReminderKind(this.storageKey);
 
   final String storageKey;
 
-  static ReminderKind fromStorageKey(String value) {
-    return ReminderKind.values.firstWhere(
-      (kind) => kind.storageKey == value,
-      orElse: () => throw ArgumentError('Unknown ReminderKind: $value'),
-    );
-  }
+  static ReminderKind fromStorageKey(String value) =>
+      _enumByStorageKey(values, (v) => v.storageKey, value, 'ReminderKind');
 }
 
 /// Lifecycle state of a [Reminder] matching GLOSSARY.md.
@@ -21,20 +27,14 @@ enum ReminderState {
   scheduled('scheduled'),
   due('due'),
   snoozed('snoozed'),
-  completed('completed'),
-  archived('archived'),
-  deleted('deleted');
+  completed('completed');
 
   const ReminderState(this.storageKey);
 
   final String storageKey;
 
-  static ReminderState fromStorageKey(String value) {
-    return ReminderState.values.firstWhere(
-      (state) => state.storageKey == value,
-      orElse: () => throw ArgumentError('Unknown ReminderState: $value'),
-    );
-  }
+  static ReminderState fromStorageKey(String value) =>
+      _enumByStorageKey(values, (v) => v.storageKey, value, 'ReminderState');
 }
 
 /// Delivery intensity when a [Reminder] triggers.
@@ -46,12 +46,25 @@ enum AlertMode {
 
   final String storageKey;
 
-  static AlertMode fromStorageKey(String value) {
-    return AlertMode.values.firstWhere(
-      (mode) => mode.storageKey == value,
-      orElse: () => throw ArgumentError('Unknown AlertMode: $value'),
-    );
-  }
+  static AlertMode fromStorageKey(String value) =>
+      _enumByStorageKey(values, (v) => v.storageKey, value, 'AlertMode');
+}
+
+/// Input bundle for creating or editing a one-shot exact-datetime [Reminder].
+class OneShotReminderInput {
+  const OneShotReminderInput({
+    required this.title,
+    this.notes,
+    required this.triggerAt,
+    this.alertMode = AlertMode.normal,
+    this.sticky = false,
+  });
+
+  final String title;
+  final String? notes;
+  final DateTime triggerAt;
+  final AlertMode alertMode;
+  final bool sticky;
 }
 
 /// Core domain record representing a user-defined prompt and trigger rule.
