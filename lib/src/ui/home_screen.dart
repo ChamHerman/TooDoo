@@ -8,7 +8,7 @@ import 'quick_create_sheet.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
-/// Primary single-timeline screen displaying Due, Scheduled, and thumb controls.
+/// Primary single-timeline screen displaying Due, Scheduled, and Recurring items.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.coordinator});
 
@@ -182,7 +182,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         builder: (context, _) {
           final due = coordinator.dueReminders;
           final scheduled = coordinator.scheduledReminders;
-          if (due.isEmpty && scheduled.isEmpty) {
+          final recurring = coordinator.recurringReminders
+              .where((r) => r.state != ReminderState.due)
+              .toList(growable: false);
+          if (due.isEmpty && scheduled.isEmpty && recurring.isEmpty) {
             return Center(
               child: Text(
                 'NO REMINDERS YET',
@@ -196,6 +199,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           }
 
           final now = coordinator.currentTime;
+          final accent = Theme.of(context).colorScheme.primary;
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
             children: [
@@ -208,14 +212,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 now: now,
                 includeDueActions: true,
               ),
-              if (due.isNotEmpty && scheduled.isNotEmpty)
+              if (due.isNotEmpty &&
+                  (scheduled.isNotEmpty || recurring.isNotEmpty))
                 const SizedBox(height: 8),
               ..._buildReminderSection(
                 context: context,
                 headerKey: const Key('scheduled_section_header'),
                 title: 'SCHEDULED',
-                accentColor: Theme.of(context).colorScheme.primary,
+                accentColor: accent,
                 reminders: scheduled,
+                now: now,
+                includeDueActions: false,
+              ),
+              if (scheduled.isNotEmpty && recurring.isNotEmpty)
+                const SizedBox(height: 8),
+              ..._buildReminderSection(
+                context: context,
+                headerKey: const Key('recurring_section_header'),
+                title: 'RECURRING',
+                accentColor: accent,
+                reminders: recurring,
                 now: now,
                 includeDueActions: false,
               ),
@@ -281,6 +297,8 @@ class _ReminderCard extends StatelessWidget {
     final isDue = reminder.state == ReminderState.due;
     final accent = Theme.of(context).colorScheme.primary;
     final borderColor = isDue ? TooDooColors.urgencyCoral : TooDooColors.border;
+    final rule = reminder.scheduleRule;
+    final activeHoursLabel = rule?.formatActiveHoursLabel();
 
     return InkWell(
       key: Key('reminder_card_${reminder.id}'),
@@ -308,6 +326,13 @@ class _ReminderCard extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (isDue && reminder.missedCount > 1) ...[
+                  _TagBadge(
+                    label: 'MISSED ×${reminder.missedCount}',
+                    color: TooDooColors.urgencyCoral,
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 if (reminder.alertMode == AlertMode.alarm)
                   const _TagBadge(
                     label: 'ALARM',
@@ -326,6 +351,21 @@ class _ReminderCard extends StatelessWidget {
                 ],
               ],
             ),
+            if (rule != null) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  _TagBadge(label: rule.formatIntervalBadge(), color: accent),
+                  if (activeHoursLabel != null)
+                    _TagBadge(
+                      label: activeHoursLabel,
+                      color: TooDooColors.textMuted,
+                    ),
+                ],
+              ),
+            ],
             if (reminder.notes != null) ...[
               const SizedBox(height: 4),
               Text(
