@@ -69,27 +69,17 @@ class QuietHoursConfig {
   DateTime nextEndAfter(DateTime instant) {
     final endHour = endMinutes ~/ 60;
     final endMinute = endMinutes % 60;
-    final sameDayEnd = instant.isUtc
-        ? DateTime.utc(instant.year, instant.month, instant.day, endHour, endMinute)
-        : DateTime(instant.year, instant.month, instant.day, endHour, endMinute);
+    final sameDayEnd = _buildAt(instant, 0, endHour, endMinute);
     if (sameDayEnd.isAfter(instant)) {
       return sameDayEnd;
     }
-    return instant.isUtc
-        ? DateTime.utc(
-            instant.year,
-            instant.month,
-            instant.day + 1,
-            endHour,
-            endMinute,
-          )
-        : DateTime(
-            instant.year,
-            instant.month,
-            instant.day + 1,
-            endHour,
-            endMinute,
-          );
+    return _buildAt(instant, 1, endHour, endMinute);
+  }
+
+  DateTime _buildAt(DateTime base, int dayOffset, int hour, int minute) {
+    return base.isUtc
+        ? DateTime.utc(base.year, base.month, base.day + dayOffset, hour, minute)
+        : DateTime(base.year, base.month, base.day + dayOffset, hour, minute);
   }
 
   QuietHoursConfig copyWith({

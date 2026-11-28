@@ -68,6 +68,29 @@ enum TimezoneAnchor {
       enumByStorageKey(values, (v) => v.storageKey, value, 'TimezoneAnchor');
 }
 
+/// Bundled configuration for optional repeat-until-resolved [Follow-Up Nag]s.
+class FollowUpNagConfig {
+  const FollowUpNagConfig({
+    required this.intervalMinutes,
+    this.maxCount = defaultMaxCount,
+  });
+
+  static const int defaultMaxCount = 10;
+
+  final int intervalMinutes;
+  final int maxCount;
+
+  /// Validates that interval and max count are positive integers.
+  void validate() {
+    if (intervalMinutes < 1) {
+      throw ArgumentError('Follow-Up Nag interval must be at least 1 minute');
+    }
+    if (maxCount < 1) {
+      throw ArgumentError('Follow-Up Nag max count must be at least 1');
+    }
+  }
+}
+
 /// Input bundle for creating or editing a one-shot exact-datetime [Reminder].
 class OneShotReminderInput {
   const OneShotReminderInput({
@@ -76,8 +99,7 @@ class OneShotReminderInput {
     required this.triggerAt,
     this.alertMode = AlertMode.normal,
     this.sticky = false,
-    this.followUpNagMinutes,
-    this.followUpNagMaxCount = 10,
+    this.followUpNag,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
   });
 
@@ -86,8 +108,7 @@ class OneShotReminderInput {
   final DateTime triggerAt;
   final AlertMode alertMode;
   final bool sticky;
-  final int? followUpNagMinutes;
-  final int followUpNagMaxCount;
+  final FollowUpNagConfig? followUpNag;
   final TimezoneAnchor timezoneAnchor;
 }
 
@@ -99,8 +120,7 @@ class CountdownReminderInput {
     required this.offset,
     this.alertMode = AlertMode.normal,
     this.sticky = false,
-    this.followUpNagMinutes,
-    this.followUpNagMaxCount = 10,
+    this.followUpNag,
   });
 
   final String title;
@@ -108,8 +128,7 @@ class CountdownReminderInput {
   final Duration offset;
   final AlertMode alertMode;
   final bool sticky;
-  final int? followUpNagMinutes;
-  final int followUpNagMaxCount;
+  final FollowUpNagConfig? followUpNag;
 }
 
 /// Input bundle for creating or editing a [Recurring Schedule] [Reminder].
@@ -121,8 +140,7 @@ class RecurringScheduleInput {
     required this.rule,
     this.alertMode = AlertMode.normal,
     this.sticky = false,
-    this.followUpNagMinutes,
-    this.followUpNagMaxCount = 10,
+    this.followUpNag,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
   });
 
@@ -132,8 +150,7 @@ class RecurringScheduleInput {
   final ScheduleRule rule;
   final AlertMode alertMode;
   final bool sticky;
-  final int? followUpNagMinutes;
-  final int followUpNagMaxCount;
+  final FollowUpNagConfig? followUpNag;
   final TimezoneAnchor timezoneAnchor;
 }
 
@@ -153,8 +170,7 @@ class Reminder {
     this.timezoneAnchor = TimezoneAnchor.wallClock,
     this.utcOffsetMinutes = 0,
     this.missedCount = 0,
-    this.followUpNagMinutes,
-    this.followUpNagMaxCount = 10,
+    this.followUpNag,
     this.nagsSentCount = 0,
     this.nextNagAt,
     this.alarmRinging = false,
@@ -176,8 +192,7 @@ class Reminder {
   final TimezoneAnchor timezoneAnchor;
   final int utcOffsetMinutes;
   final int missedCount;
-  final int? followUpNagMinutes;
-  final int followUpNagMaxCount;
+  final FollowUpNagConfig? followUpNag;
   final int nagsSentCount;
   final DateTime? nextNagAt;
   final bool alarmRinging;
@@ -185,13 +200,18 @@ class Reminder {
   final DateTime createdAt;
   final DateTime updatedAt;
 
-  /// Effective next trigger timestamp accounting for an active snooze.
+  /// Effective next trigger timestamp accounting for an active snooze or nag.
   DateTime get nextTriggerAt {
     if (state == ReminderState.snoozed && snoozedUntil != null) {
       return snoozedUntil!;
     }
-    if (state == ReminderState.due && nextOccurrenceAt != null) {
-      return nextOccurrenceAt!;
+    if (state == ReminderState.due) {
+      if (nextOccurrenceAt != null && nextNagAt != null) {
+        return nextNagAt!.isBefore(nextOccurrenceAt!)
+            ? nextNagAt!
+            : nextOccurrenceAt!;
+      }
+      return nextOccurrenceAt ?? nextNagAt ?? scheduledAt;
     }
     return scheduledAt;
   }
@@ -213,9 +233,8 @@ class Reminder {
     TimezoneAnchor? timezoneAnchor,
     int? utcOffsetMinutes,
     int? missedCount,
-    int? followUpNagMinutes,
-    bool clearFollowUpNagMinutes = false,
-    int? followUpNagMaxCount,
+    FollowUpNagConfig? followUpNag,
+    bool clearFollowUpNag = false,
     int? nagsSentCount,
     DateTime? nextNagAt,
     bool clearNextNagAt = false,
@@ -242,10 +261,7 @@ class Reminder {
       timezoneAnchor: timezoneAnchor ?? this.timezoneAnchor,
       utcOffsetMinutes: utcOffsetMinutes ?? this.utcOffsetMinutes,
       missedCount: missedCount ?? this.missedCount,
-      followUpNagMinutes: clearFollowUpNagMinutes
-          ? null
-          : (followUpNagMinutes ?? this.followUpNagMinutes),
-      followUpNagMaxCount: followUpNagMaxCount ?? this.followUpNagMaxCount,
+      followUpNag: clearFollowUpNag ? null : (followUpNag ?? this.followUpNag),
       nagsSentCount: nagsSentCount ?? this.nagsSentCount,
       nextNagAt: clearNextNagAt ? null : (nextNagAt ?? this.nextNagAt),
       alarmRinging: alarmRinging ?? this.alarmRinging,
@@ -273,8 +289,9 @@ class Reminder {
       'timezone_anchor': timezoneAnchor.storageKey,
       'utc_offset_minutes': utcOffsetMinutes,
       'missed_count': missedCount,
-      'follow_up_nag_minutes': followUpNagMinutes,
-      'follow_up_nag_max_count': followUpNagMaxCount,
+      'follow_up_nag_minutes': followUpNag?.intervalMinutes,
+      'follow_up_nag_max_count':
+          followUpNag?.maxCount ?? FollowUpNagConfig.defaultMaxCount,
       'nags_sent_count': nagsSentCount,
       'next_nag_at': nextNagAt?.millisecondsSinceEpoch,
       'alarm_ringing': alarmRinging ? 1 : 0,
@@ -291,7 +308,12 @@ class Reminder {
     final nextOccMillis = map['next_occurrence_at'] as int?;
     final snoozedMillis = map['snoozed_until'] as int?;
     final nextNagMillis = map['next_nag_at'] as int?;
+    final nagMinutes = map['follow_up_nag_minutes'] as int?;
+    final nagMax =
+        (map['follow_up_nag_max_count'] as int?) ??
+        FollowUpNagConfig.defaultMaxCount;
     final rawAnchor = map['timezone_anchor'] as String?;
+
     return Reminder(
       id: map['id']! as String,
       title: map['title']! as String,
@@ -314,8 +336,9 @@ class Reminder {
           : TimezoneAnchor.fromStorageKey(rawAnchor),
       utcOffsetMinutes: (map['utc_offset_minutes'] as int?) ?? 0,
       missedCount: (map['missed_count'] as int?) ?? 0,
-      followUpNagMinutes: map['follow_up_nag_minutes'] as int?,
-      followUpNagMaxCount: (map['follow_up_nag_max_count'] as int?) ?? 10,
+      followUpNag: nagMinutes == null
+          ? null
+          : FollowUpNagConfig(intervalMinutes: nagMinutes, maxCount: nagMax),
       nagsSentCount: (map['nags_sent_count'] as int?) ?? 0,
       nextNagAt: nextNagMillis == null
           ? null

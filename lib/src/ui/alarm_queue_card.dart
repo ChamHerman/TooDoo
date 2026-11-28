@@ -4,18 +4,18 @@ import '../domain/reminder.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
-/// Unified combined Alarm Queue Card rendered when >= 2 Alarms overlap.
+/// Unified combined Alarm Queue Card rendered when >= 2 Alarm-mode Reminders overlap.
 class UnifiedAlarmQueueCard extends StatelessWidget {
   const UnifiedAlarmQueueCard({
     super.key,
-    required this.alarms,
+    required this.reminders,
     required this.onCompleteItem,
     required this.onSnooze15mItem,
     required this.onCompleteAll,
     required this.onSnoozeAll15m,
   });
 
-  final List<Reminder> alarms;
+  final List<Reminder> reminders;
   final ValueChanged<String> onCompleteItem;
   final ValueChanged<String> onSnooze15mItem;
   final VoidCallback onCompleteAll;
@@ -39,7 +39,7 @@ class UnifiedAlarmQueueCard extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                'ALARM QUEUE (${alarms.length})',
+                'ALARM QUEUE (${reminders.length})',
                 style: TooDooTheme.monoNumeric.copyWith(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
@@ -48,7 +48,7 @@ class UnifiedAlarmQueueCard extends StatelessWidget {
                 ),
               ),
               Text(
-                formatDateTimeStamp(alarms.first.scheduledAt),
+                formatDateTimeStamp(reminders.first.scheduledAt),
                 style: TooDooTheme.monoNumeric.copyWith(
                   fontSize: 11,
                   color: TooDooColors.textMuted,
@@ -57,7 +57,7 @@ class UnifiedAlarmQueueCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 10),
-          for (final alarm in alarms) ...[
+          for (final reminder in reminders) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
@@ -69,7 +69,7 @@ class UnifiedAlarmQueueCard extends StatelessWidget {
                 children: [
                   Expanded(
                     child: Text(
-                      alarm.title,
+                      reminder.title,
                       style: const TextStyle(
                         color: TooDooColors.textPrimary,
                         fontWeight: FontWeight.w600,
@@ -77,13 +77,13 @@ class UnifiedAlarmQueueCard extends StatelessWidget {
                     ),
                   ),
                   TextButton(
-                    key: Key('queue_snooze_15m_${alarm.id}'),
-                    onPressed: () => onSnooze15mItem(alarm.id),
+                    key: Key('queue_snooze_15m_${reminder.id}'),
+                    onPressed: () => onSnooze15mItem(reminder.id),
                     child: const Text('+15m'),
                   ),
                   FilledButton(
-                    key: Key('queue_done_${alarm.id}'),
-                    onPressed: () => onCompleteItem(alarm.id),
+                    key: Key('queue_done_${reminder.id}'),
+                    onPressed: () => onCompleteItem(reminder.id),
                     style: FilledButton.styleFrom(
                       backgroundColor: accent,
                       foregroundColor: TooDooColors.canvas,

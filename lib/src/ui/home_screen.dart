@@ -128,9 +128,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           reminder: reminder,
           now: now,
           onTap: () => _openQuickCreate(context, existing: reminder),
-          onStopAlarm: reminder.alarmRinging
-              ? () => widget.coordinator.stopAlarm(reminder.id)
-              : null,
           onComplete: includeDueActions
               ? () => widget.coordinator.completeReminder(reminder.id)
               : null,
@@ -216,7 +213,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       body: ListenableBuilder(
         listenable: coordinator,
         builder: (context, _) {
-          final alarmQueue = coordinator.activeAlarmQueue;
+          final alarmQueue = coordinator.ringingAlarmQueue;
           final showUnifiedQueue = alarmQueue.length >= 2;
           final queuedIds = showUnifiedQueue
               ? alarmQueue.map((r) => r.id).toSet()
@@ -252,14 +249,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             children: [
               if (showUnifiedQueue) ...[
                 UnifiedAlarmQueueCard(
-                  alarms: alarmQueue,
+                  reminders: alarmQueue,
                   onCompleteItem: coordinator.completeReminder,
                   onSnooze15mItem: (id) => coordinator.snoozeReminder(
                     id,
                     const Duration(minutes: 15),
                   ),
-                  onCompleteAll: coordinator.completeAllActiveAlarms,
-                  onSnoozeAll15m: () => coordinator.snoozeAllActiveAlarms(
+                  onCompleteAll: coordinator.completeAllRingingAlarms,
+                  onSnoozeAll15m: () => coordinator.snoozeAllRingingAlarms(
                     const Duration(minutes: 15),
                   ),
                 ),
@@ -340,7 +337,6 @@ class _ReminderCard extends StatelessWidget {
     required this.reminder,
     required this.now,
     required this.onTap,
-    this.onStopAlarm,
     this.onComplete,
     this.onSnooze15m,
     this.onSnooze1h,
@@ -350,7 +346,6 @@ class _ReminderCard extends StatelessWidget {
   final Reminder reminder;
   final DateTime now;
   final VoidCallback onTap;
-  final VoidCallback? onStopAlarm;
   final VoidCallback? onComplete;
   final VoidCallback? onSnooze15m;
   final VoidCallback? onSnooze1h;
@@ -415,7 +410,7 @@ class _ReminderCard extends StatelessWidget {
                 ],
               ],
             ),
-            if (rule != null || reminder.followUpNagMinutes != null) ...[
+            if (rule != null || reminder.followUpNag != null) ...[
               const SizedBox(height: 6),
               Wrap(
                 spacing: 6,
@@ -428,9 +423,9 @@ class _ReminderCard extends StatelessWidget {
                       label: activeHoursLabel,
                       color: TooDooColors.textMuted,
                     ),
-                  if (reminder.followUpNagMinutes != null)
+                  if (reminder.followUpNag != null)
                     _TagBadge(
-                      label: 'NAG ${reminder.followUpNagMinutes}M',
+                      label: 'NAG ${reminder.followUpNag!.intervalMinutes}M',
                       color: TooDooColors.textMuted,
                     ),
                 ],
@@ -484,13 +479,6 @@ class _ReminderCard extends StatelessWidget {
                     filled: true,
                     onTap: onComplete!,
                   ),
-                  if (onStopAlarm != null)
-                    _ActionPill(
-                      key: Key('stop_alarm_${reminder.id}'),
-                      label: 'Stop',
-                      color: TooDooColors.urgencyCoral,
-                      onTap: onStopAlarm!,
-                    ),
                   _ActionPill(
                     key: Key('snooze_15m_${reminder.id}'),
                     label: '+15m',

@@ -214,57 +214,43 @@ class RecurringRuleFields extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 8),
-        Container(
-          decoration: BoxDecoration(
-            color: TooDooColors.surfaceElevated,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: TooDooColors.border),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Column(
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Active Hours window',
-                    style: TextStyle(color: TooDooColors.textPrimary),
-                  ),
-                  Switch(
-                    value: draft.activeHoursEnabled,
-                    activeThumbColor: accent,
-                    onChanged: (value) {
-                      draft.activeHoursEnabled = value;
-                      onChanged();
-                    },
-                  ),
-                ],
-              ),
-              if (draft.activeHoursEnabled)
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: onPickActiveStart,
-                        child: Text(
-                          formatMinutesOfDay(draft.activeStartMinutes),
+        RetroSwitchCard(
+          label: 'Active Hours window',
+          value: draft.activeHoursEnabled,
+          activeColor: accent,
+          onChanged: (value) {
+            draft.activeHoursEnabled = value;
+            onChanged();
+          },
+          child: draft.activeHoursEnabled
+              ? Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: onPickActiveStart,
+                          child: Text(
+                            formatMinutesOfDay(draft.activeStartMinutes),
+                          ),
                         ),
                       ),
-                    ),
-                    const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 8),
-                      child: Text('to'),
-                    ),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: onPickActiveEnd,
-                        child: Text(formatMinutesOfDay(draft.activeEndMinutes)),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 8),
+                        child: Text('to'),
                       ),
-                    ),
-                  ],
-                ),
-            ],
-          ),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: onPickActiveEnd,
+                          child: Text(
+                            formatMinutesOfDay(draft.activeEndMinutes),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : null,
         ),
         const SizedBox(height: 8),
         Row(

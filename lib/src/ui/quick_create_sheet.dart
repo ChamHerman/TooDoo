@@ -58,12 +58,14 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     _maxOccurrencesController = TextEditingController(
       text: _recurringDraft.maxOccurrencesText,
     );
-    _nagEnabled = existing?.followUpNagMinutes != null;
+    _nagEnabled = existing?.followUpNag != null;
     _nagMinutesController = TextEditingController(
-      text: (existing?.followUpNagMinutes ?? 15).toString(),
+      text: (existing?.followUpNag?.intervalMinutes ?? 15).toString(),
     );
     _nagMaxController = TextEditingController(
-      text: (existing?.followUpNagMaxCount ?? 10).toString(),
+      text:
+          (existing?.followUpNag?.maxCount ?? FollowUpNagConfig.defaultMaxCount)
+              .toString(),
     );
 
     _kind = existing?.kind ?? ReminderKind.oneShotDatetime;
@@ -133,11 +135,10 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   }
 
   Future<void> _pickTime() async {
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.fromDateTime(_selectedDateTime),
-    );
-    if (picked == null || !mounted) {
+    final currentMinutes =
+        (_selectedDateTime.hour * 60) + _selectedDateTime.minute;
+    final minutes = await pickMinutesOfDay(context, currentMinutes);
+    if (minutes == null || !mounted) {
       return;
     }
     setState(() {
@@ -145,8 +146,8 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
         _selectedDateTime.year,
         _selectedDateTime.month,
         _selectedDateTime.day,
-        picked.hour,
-        picked.minute,
+        minutes ~/ 60,
+        minutes % 60,
       );
       _validationError = null;
     });
@@ -156,14 +157,10 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     final current = isStart
         ? _recurringDraft.activeStartMinutes
         : _recurringDraft.activeEndMinutes;
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay(hour: current ~/ 60, minute: current % 60),
-    );
-    if (picked == null || !mounted) {
+    final minutes = await pickMinutesOfDay(context, current);
+    if (minutes == null || !mounted) {
       return;
     }
-    final minutes = (picked.hour * 60) + picked.minute;
     setState(() {
       if (isStart) {
         _recurringDraft.activeStartMinutes = minutes;
@@ -246,19 +243,18 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     }
   }
 
-  ({int? nagMinutes, int maxCount}) _parseNagConfig() {
+  FollowUpNagConfig? _parseNagConfig() {
     if (!_nagEnabled) {
-      return (nagMinutes: null, maxCount: 10);
+      return null;
     }
-    final minutes = int.tryParse(_nagMinutesController.text.trim());
-    if (minutes == null || minutes < 1) {
-      throw ArgumentError('Follow-Up Nag interval must be at least 1 minute');
-    }
-    final maxCount = int.tryParse(_nagMaxController.text.trim());
-    if (maxCount == null || maxCount < 1) {
-      throw ArgumentError('Follow-Up Nag max count must be at least 1');
-    }
-    return (nagMinutes: minutes, maxCount: maxCount);
+    final minutes = int.tryParse(_nagMinutesController.text.trim()) ?? 0;
+    final maxCount = int.tryParse(_nagMaxController.text.trim()) ?? 0;
+    final config = FollowUpNagConfig(
+      intervalMinutes: minutes,
+      maxCount: maxCount,
+    );
+    config.validate();
+    return config;
   }
 
   Future<void> _saveCountdown(String title) async {
@@ -281,8 +277,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       offset: offset,
       alertMode: _alertMode,
       sticky: _sticky,
-      followUpNagMinutes: nag.nagMinutes,
-      followUpNagMaxCount: nag.maxCount,
+      followUpNag: nag,
     );
     final existing = widget.existing;
     if (existing == null) {
@@ -318,8 +313,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       rule: rule,
       alertMode: _alertMode,
       sticky: _sticky,
-      followUpNagMinutes: nag.nagMinutes,
-      followUpNagMaxCount: nag.maxCount,
+      followUpNag: nag,
       timezoneAnchor: _recurringDraft.timezoneAnchor,
     );
     if (existing == null) {
@@ -347,8 +341,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       triggerAt: _selectedDateTime,
       alertMode: _alertMode,
       sticky: _sticky,
-      followUpNagMinutes: nag.nagMinutes,
-      followUpNagMaxCount: nag.maxCount,
+      followUpNag: nag,
       timezoneAnchor: _recurringDraft.timezoneAnchor,
     );
     if (existing == null) {
@@ -511,8 +504,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                             key: const Key('countdown_custom_minutes_field'),
                             controller: _countdownValueController,
                             keyboardType: TextInputType.number,
-                            onChanged: (_) =>
-                                setState(_syncCountdownPreview),
+                            onChanged: (_) => setState(_syncCountdownPreview),
                             decoration: InputDecoration(
                               labelText: _countdownUsesHours
                                   ? 'Hours from now'
@@ -620,68 +612,30 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                     ],
                   ),
                   const SizedBox(height: 8),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: TooDooColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: TooDooColors.border),
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 4,
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          'Sticky after trigger',
-                          style: TextStyle(color: TooDooColors.textPrimary),
-                        ),
-                        Switch(
-                          key: const Key('sticky_toggle_switch'),
-                          value: _sticky,
-                          activeThumbColor: accent,
-                          onChanged: (value) => setState(() => _sticky = value),
-                        ),
-                      ],
-                    ),
+                  RetroSwitchCard(
+                    switchKey: const Key('sticky_toggle_switch'),
+                    label: 'Sticky after trigger',
+                    value: _sticky,
+                    activeColor: accent,
+                    onChanged: (value) => setState(() => _sticky = value),
                   ),
                   const SizedBox(height: 8),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: TooDooColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: TooDooColors.border),
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 4,
-                    ),
-                    child: Column(
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              'Follow-Up Nag when Due',
-                              style: TextStyle(color: TooDooColors.textPrimary),
-                            ),
-                            Switch(
-                              key: const Key('follow_up_nag_toggle'),
-                              value: _nagEnabled,
-                              activeThumbColor: accent,
-                              onChanged: (v) => setState(() => _nagEnabled = v),
-                            ),
-                          ],
-                        ),
-                        if (_nagEnabled)
-                          Padding(
+                  RetroSwitchCard(
+                    switchKey: const Key('follow_up_nag_toggle'),
+                    label: 'Follow-Up Nag when Due',
+                    value: _nagEnabled,
+                    activeColor: accent,
+                    onChanged: (v) => setState(() => _nagEnabled = v),
+                    child: _nagEnabled
+                        ? Padding(
                             padding: const EdgeInsets.only(bottom: 8),
                             child: Row(
                               children: [
                                 Expanded(
                                   child: TextField(
-                                    key: const Key('follow_up_nag_minutes_field'),
+                                    key: const Key(
+                                      'follow_up_nag_minutes_field',
+                                    ),
                                     controller: _nagMinutesController,
                                     keyboardType: TextInputType.number,
                                     decoration: const InputDecoration(
@@ -702,9 +656,8 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
                                 ),
                               ],
                             ),
-                          ),
-                      ],
-                    ),
+                          )
+                        : null,
                   ),
                 ],
               ),

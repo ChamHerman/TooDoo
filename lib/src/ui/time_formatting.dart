@@ -1,3 +1,20 @@
+import 'package:flutter/material.dart';
+
+/// Prompts the user to pick a time-of-day and returns minutes since midnight.
+Future<int?> pickMinutesOfDay(BuildContext context, int initialMinutes) async {
+  final picked = await showTimePicker(
+    context: context,
+    initialTime: TimeOfDay(
+      hour: initialMinutes ~/ 60,
+      minute: initialMinutes % 60,
+    ),
+  );
+  if (picked == null) {
+    return null;
+  }
+  return (picked.hour * 60) + picked.minute;
+}
+
 /// Formats [value] as `YYYY-MM-DD HH:MM` for tabular monospace display.
 String formatDateTimeStamp(DateTime value) {
   String pad2(int n) => n.toString().padLeft(2, '0');

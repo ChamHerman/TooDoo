@@ -53,3 +53,55 @@ class RetroTogglePill extends StatelessWidget {
     );
   }
 }
+
+/// Shared bordered switch card container used across form sheets.
+class RetroSwitchCard extends StatelessWidget {
+  const RetroSwitchCard({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.activeColor,
+    required this.onChanged,
+    this.switchKey,
+    this.child,
+  });
+
+  final String label;
+  final bool value;
+  final Color activeColor;
+  final ValueChanged<bool> onChanged;
+  final Key? switchKey;
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: TooDooColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: TooDooColors.border),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Column(
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                label,
+                style: const TextStyle(color: TooDooColors.textPrimary),
+              ),
+              Switch(
+                key: switchKey,
+                value: value,
+                activeThumbColor: activeColor,
+                onChanged: onChanged,
+              ),
+            ],
+          ),
+          ?child,
+        ],
+      ),
+    );
+  }
+}

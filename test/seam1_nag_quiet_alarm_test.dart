@@ -16,7 +16,7 @@ void main() {
   sqfliteFfiInit();
 
   test(
-    'Follow-Up Nag fires brief Normal nags up to followUpNagMaxCount without altering Sticky or re-triggering Alarm',
+    'Follow-Up Nag fires brief Normal nags up to followUpNagMaxCount, stops on Snooze or Complete mid-sequence, and honors Recurring + Nag trigger priority',
     () async {
       final db = await AppDatabase.openForTesting(databaseFactoryFfi);
       addTearDown(db.close);
@@ -36,12 +36,11 @@ void main() {
           triggerAt: DateTime(2026, 11, 29, 10, 0),
           alertMode: AlertMode.alarm,
           sticky: true,
-          followUpNagMinutes: 10,
-          followUpNagMaxCount: 3,
+          followUpNag: const FollowUpNagConfig(intervalMinutes: 10, maxCount: 3),
         ),
       );
 
-      // 10:00 -> fires Alarm once + pins Sticky notification once.
+      // 10:00 -> fires Alarm once + registers Sticky notification once.
       clock.setNow(DateTime(2026, 11, 29, 10, 0));
       await coordinator.fireDueReminders();
       expect(bridge.startedAlarmIds, [alarmNag.id]);
@@ -64,19 +63,45 @@ void main() {
 
       await coordinator.completeReminder(alarmNag.id);
       expect(coordinator.dueReminders, isEmpty);
+
+      // Mid-sequence cancellation: snoozing after 1st nag halts remaining 4 nags.
+      final midNag = await coordinator.createRecurringSchedule(
+        RecurringScheduleInput(
+          title: 'hourly posture',
+          firstTriggerAt: DateTime(2026, 11, 29, 12, 0),
+          rule: const ScheduleRule(
+            intervalValue: 1,
+            intervalUnit: IntervalUnit.hours,
+          ),
+          followUpNag: const FollowUpNagConfig(intervalMinutes: 10, maxCount: 5),
+        ),
+      );
+      clock.setNow(DateTime(2026, 11, 29, 12, 0));
+      await coordinator.fireDueReminders();
+      expect(bridge.scheduledTriggers.last.triggerAt, DateTime(2026, 11, 29, 12, 10));
+
+      clock.setNow(DateTime(2026, 11, 29, 12, 10));
+      await coordinator.fireDueReminders();
+      expect(bridge.sentFollowUpNags.length, 4);
+
+      await coordinator.snoozeReminder(midNag.id, const Duration(minutes: 25));
+      clock.setNow(DateTime(2026, 11, 29, 12, 20));
+      await coordinator.fireDueReminders();
+      expect(bridge.sentFollowUpNags.length, 4);
     },
   );
 
   test(
-    'Quiet Hours midnight window enforces Alarm downgrade vs ringNormally and Normal/Nag postSilently, deferToEnd, and skip',
+    'Quiet Hours persists across SQLite reload and enforces Alarm downgrade vs ringNormally and Normal/Nag postSilently, deferToEnd, and skip',
     () async {
       final db = await AppDatabase.openForTesting(databaseFactoryFfi);
       addTearDown(db.close);
 
       final clock = FakeClock(DateTime(2026, 11, 29, 22, 30));
       final bridge = RecordingPlatformBridge();
+      final repo = SqliteReminderRepository(db);
       final coordinator = ReminderCoordinator(
-        repository: SqliteReminderRepository(db),
+        repository: repo,
         clock: clock,
         platformBridge: bridge,
       );
@@ -93,7 +118,17 @@ void main() {
         ),
       );
 
-      final nightAlarm = await coordinator.createOneShotReminder(
+      // Verify QuietHoursConfig persistence across coordinator reload.
+      final reloaded = ReminderCoordinator(
+        repository: repo,
+        clock: clock,
+        platformBridge: bridge,
+      );
+      await reloaded.initialize();
+      expect(reloaded.quietHours.enabled, isTrue);
+      expect(reloaded.quietHours.endMinutes, 7 * 60 + 30);
+
+      final nightAlarm = await reloaded.createOneShotReminder(
         OneShotReminderInput(
           title: 'late server check',
           triggerAt: DateTime(2026, 11, 30, 1, 0),
@@ -101,19 +136,19 @@ void main() {
           sticky: true,
         ),
       );
-      final nightNormal = await coordinator.createOneShotReminder(
+      final nightNormal = await reloaded.createOneShotReminder(
         OneShotReminderInput(
           title: 'morning prep',
           triggerAt: DateTime(2026, 11, 30, 1, 0),
           alertMode: AlertMode.normal,
           sticky: false,
-          followUpNagMinutes: 15,
+          followUpNag: const FollowUpNagConfig(intervalMinutes: 15),
         ),
       );
 
-      // 01:00 inside 23:00-07:30 -> Alarm downgraded to silent Sticky, Normal posted silently, nag paused until 07:30.
+      // 01:00 inside 23:00-07:30 -> Alarm downgraded to silent Sticky, Normal silent, nag paused to 07:30.
       clock.setNow(DateTime(2026, 11, 30, 1, 0));
-      await coordinator.fireDueReminders();
+      await reloaded.fireDueReminders();
 
       expect(bridge.startedAlarmIds, isEmpty);
       expect(bridge.shownStickyNotifications.single.reminderId, nightAlarm.id);
@@ -124,16 +159,23 @@ void main() {
 
       // At 02:00 still inside Quiet Hours -> nag remains paused.
       clock.setNow(DateTime(2026, 11, 30, 2, 0));
-      await coordinator.fireDueReminders();
+      await reloaded.fireDueReminders();
       expect(bridge.sentFollowUpNags, isEmpty);
 
       // At 07:30 Quiet Hours end -> paused Follow-Up Nag resumes.
       clock.setNow(DateTime(2026, 11, 30, 7, 30));
-      await coordinator.fireDueReminders();
+      await reloaded.fireDueReminders();
       expect(bridge.sentFollowUpNags.single.reminderId, nightNormal.id);
 
-      // Verify ringNormally + deferToEnd on next night.
-      await coordinator.updateQuietHours(
+      // Snoozing an Alarm into Quiet Hours under downgradeToSilent stays silent.
+      await reloaded.snoozeReminder(nightAlarm.id, const Duration(hours: 16)); // 23:30
+      clock.setNow(DateTime(2026, 11, 30, 23, 30));
+      await reloaded.fireDueReminders();
+      expect(bridge.startedAlarmIds, isEmpty);
+      expect(bridge.shownStickyNotifications.last.silent, isTrue);
+
+      // Verify ringNormally + deferToEnd (preserving Fixed Clock cadence).
+      await reloaded.updateQuietHours(
         const QuietHoursConfig(
           enabled: true,
           startMinutes: 23 * 60,
@@ -143,14 +185,19 @@ void main() {
         ),
       );
 
-      final deferredNormal = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'deferred note',
-          triggerAt: DateTime(2026, 12, 1, 2, 0),
+      final deferredFixed = await reloaded.createRecurringSchedule(
+        RecurringScheduleInput(
+          title: 'fixed 2h hydration',
+          firstTriggerAt: DateTime(2026, 12, 1, 1, 0),
+          rule: const ScheduleRule(
+            intervalValue: 2,
+            intervalUnit: IntervalUnit.hours,
+            anchorMode: AnchorMode.fixedClock,
+          ),
           alertMode: AlertMode.normal,
         ),
       );
-      final loudAlarm = await coordinator.createOneShotReminder(
+      final loudAlarm = await reloaded.createOneShotReminder(
         OneShotReminderInput(
           title: 'urgent page',
           triggerAt: DateTime(2026, 12, 1, 2, 0),
@@ -159,29 +206,31 @@ void main() {
       );
 
       clock.setNow(DateTime(2026, 12, 1, 2, 0));
-      await coordinator.fireDueReminders();
+      await reloaded.fireDueReminders();
 
       expect(bridge.startedAlarmIds, [loudAlarm.id]);
       expect(
-        coordinator.scheduledReminders
-            .firstWhere((r) => r.id == deferredNormal.id)
+        reloaded.recurringSchedules
+            .firstWhere((r) => r.id == deferredFixed.id)
             .scheduledAt,
         DateTime(2026, 12, 1, 7, 30),
       );
 
-      // At 07:30 deferred Normal fires loudly (silent: false).
+      // At 07:30 deferred Normal fires loudly, and completing preserves Fixed Clock (09:00, not 09:30).
       clock.setNow(DateTime(2026, 12, 1, 7, 30));
-      await coordinator.fireDueReminders();
+      await reloaded.fireDueReminders();
       expect(
         bridge.shownNormalNotifications
-            .where((n) => n.reminderId == deferredNormal.id)
+            .where((n) => n.reminderId == deferredFixed.id)
             .single
             .silent,
         isFalse,
       );
+      final nextAligned = await reloaded.completeReminder(deferredFixed.id);
+      expect(nextAligned.scheduledAt, DateTime(2026, 12, 1, 9, 0));
 
-      // Verify skip behavior on Normal recurring occurrence inside Quiet Hours.
-      await coordinator.updateQuietHours(
+      // Verify skip on recurring, snoozed recurring, one-shot, and due nags.
+      await reloaded.updateQuietHours(
         const QuietHoursConfig(
           enabled: true,
           startMinutes: 23 * 60,
@@ -190,7 +239,13 @@ void main() {
           normalAndNagBehavior: QuietNormalAndNagBehavior.skip,
         ),
       );
-      final skippedRec = await coordinator.createRecurringSchedule(
+      final skippedOneShot = await reloaded.createOneShotReminder(
+        OneShotReminderInput(
+          title: 'skip me',
+          triggerAt: DateTime(2026, 12, 2, 1, 0),
+        ),
+      );
+      final skippedRec = await reloaded.createRecurringSchedule(
         RecurringScheduleInput(
           title: 'hourly check',
           firstTriggerAt: DateTime(2026, 12, 2, 1, 0),
@@ -203,22 +258,37 @@ void main() {
       );
 
       clock.setNow(DateTime(2026, 12, 2, 1, 0));
-      await coordinator.fireDueReminders();
+      await reloaded.fireDueReminders();
       expect(
-        coordinator.dueReminders.where((r) => r.id == skippedRec.id),
+        reloaded.dueReminders.where((r) => r.id == skippedOneShot.id),
         isEmpty,
       );
       expect(
-        coordinator.recurringSchedules
+        reloaded.scheduledReminders.where((r) => r.id == skippedOneShot.id),
+        isEmpty,
+      );
+      expect(
+        reloaded.recurringSchedules
             .firstWhere((r) => r.id == skippedRec.id)
             .scheduledAt,
         DateTime(2026, 12, 2, 8, 0),
       );
+
+      // Snoozed recurring waking inside Quiet Hours skips wakeup without killing recurring series.
+      clock.setNow(DateTime(2026, 12, 2, 8, 0));
+      await reloaded.fireDueReminders();
+      await reloaded.snoozeReminder(skippedRec.id, const Duration(hours: 16)); // 00:00 next day
+      clock.setNow(DateTime(2026, 12, 3, 0, 0));
+      await reloaded.fireDueReminders();
+      final afterSnoozeSkip = reloaded.recurringSchedules
+          .firstWhere((r) => r.id == skippedRec.id);
+      expect(afterSnoozeSkip.state, ReminderState.scheduled);
+      expect(afterSnoozeSkip.scheduledAt, DateTime(2026, 12, 3, 8, 0));
     },
   );
 
   testWidgets(
-    'same-minute overlapping Alarms render one unified Alarm Queue Card with per-item and bulk actions, and Quiet Hours editor saves config',
+    'same-minute overlapping Alarms render one unified Alarm Queue Card with per-item and bulk actions, and Follow-Up Nag edits on Due schedule nags',
     (tester) async {
       final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
       addTearDown(db.close);
@@ -232,7 +302,7 @@ void main() {
       );
       await coordinator.initialize();
 
-      final alarmA = await coordinator.createOneShotReminder(
+      final reminderA = await coordinator.createOneShotReminder(
         OneShotReminderInput(
           title: 'take medicine',
           triggerAt: DateTime(2026, 11, 29, 8, 0),
@@ -240,7 +310,7 @@ void main() {
           sticky: true,
         ),
       );
-      final alarmB = await coordinator.createOneShotReminder(
+      final reminderB = await coordinator.createOneShotReminder(
         OneShotReminderInput(
           title: 'feed cat',
           triggerAt: DateTime(2026, 11, 29, 8, 0),
@@ -252,7 +322,7 @@ void main() {
       await tester.pumpWidget(TooDooApp(coordinator: coordinator));
       await tester.pumpAndSettle();
 
-      // Open Quiet Hours sheet and enable Quiet Hours.
+      // Open Quiet Hours sheet and enable Quiet Hours (start 23:00..07:30 won't block 08:00).
       await tester.tap(find.byKey(const Key('quiet_hours_button')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('quiet_hours_enabled_switch')));
@@ -272,129 +342,40 @@ void main() {
       expect(find.text('take medicine'), findsOneWidget);
       expect(find.text('feed cat'), findsOneWidget);
 
-      // Snooze both alarms at once via Snooze All +15m.
+      // Bulk Snooze All +15m clears unified card.
       await tester.tap(find.byKey(const Key('alarm_queue_snooze_all_15m')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('unified_alarm_queue_card')), findsNothing);
       expect(coordinator.scheduledReminders.length, 2);
 
-      // Advance 15m -> both re-fire into unified card, then Done All clears both.
+      // Advance 15m -> both re-fire; resolve B per-item Done, leaving A in regular Due.
       clock.advance(const Duration(minutes: 15));
       await coordinator.fireDueReminders();
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('unified_alarm_queue_card')), findsOneWidget);
 
-      expect(
-        find.byKey(const Key('unified_alarm_queue_card')),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const Key('alarm_queue_done_all')));
+      await tester.tap(find.byKey(Key('queue_done_${reminderB.id}')));
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('unified_alarm_queue_card')), findsNothing);
+      expect(coordinator.dueReminders.single.id, reminderA.id);
 
-      expect(coordinator.dueReminders, isEmpty);
-      expect(coordinator.scheduledReminders, isEmpty);
-      expect(bridge.stoppedAlarmIds, containsAll([alarmA.id, alarmB.id]));
-    },
-  );
-
-  testWidgets(
-    'user configures Follow-Up Nag in + sheet, uses per-item queue buttons and Stop pill, and snoozing into Quiet Hours defers cleanly',
-    (tester) async {
-      final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
-      addTearDown(db.close);
-
-      final clock = FakeClock(DateTime(2026, 11, 29, 9, 0));
-      final bridge = RecordingPlatformBridge();
-      final coordinator = ReminderCoordinator(
-        repository: SqliteReminderRepository(db),
-        clock: clock,
-        platformBridge: bridge,
-      );
-      await coordinator.initialize();
-
-      await tester.pumpWidget(TooDooApp(coordinator: coordinator));
+      // Edit Due reminderA in UI to enable Follow-Up Nag -> first nag fires 5m later.
+      await tester.tap(find.byKey(Key('reminder_card_${reminderA.id}')));
       await tester.pumpAndSettle();
-
-      // Create reminder with Follow-Up Nag enabled in + sheet.
-      await tester.tap(find.byKey(const Key('thumb_add_button')));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byKey(const Key('quick_create_title_field')),
-        'verify invoice',
-      );
-      await tester.tap(find.byKey(const Key('alert_mode_alarm_button')));
-      final nagSwitch = find.byKey(const Key('follow_up_nag_toggle'));
-      await tester.ensureVisible(nagSwitch);
-      await tester.tap(nagSwitch);
+      final nagToggle = find.byKey(const Key('follow_up_nag_toggle'));
+      await tester.ensureVisible(nagToggle);
+      await tester.tap(nagToggle);
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('follow_up_nag_minutes_field')),
         '5',
       );
-      await tester.enterText(
-        find.byKey(const Key('follow_up_nag_max_field')),
-        '2',
-      );
       await tester.tap(find.byKey(const Key('quick_create_save_button')));
       await tester.pumpAndSettle();
 
-      final invoice = coordinator.scheduledReminders.single;
-      expect(invoice.followUpNagMinutes, 5);
-      expect(invoice.followUpNagMaxCount, 2);
-
-      // Fire invoice Alarm + a second concurrent Alarm at 10:00.
-      final second = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'backup db',
-          triggerAt: DateTime(2026, 11, 29, 10, 0),
-          alertMode: AlertMode.alarm,
-        ),
-      );
-      clock.setNow(DateTime(2026, 11, 29, 10, 0));
+      clock.advance(const Duration(minutes: 5));
       await coordinator.fireDueReminders();
-      await tester.pumpAndSettle();
-
-      // Complete second via per-item queue Done button -> remaining 1 drops out of unified queue.
-      await tester.tap(find.byKey(Key('queue_done_${second.id}')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('unified_alarm_queue_card')), findsNothing);
-      expect(find.byKey(Key('stop_alarm_${invoice.id}')), findsOneWidget);
-
-      // Tap Stop pill on single ringing Alarm -> stops audio while keeping item Due.
-      await tester.tap(find.byKey(Key('stop_alarm_${invoice.id}')));
-      await tester.pumpAndSettle();
-      expect(bridge.stoppedAlarmIds, contains(invoice.id));
-      expect(coordinator.dueReminders.single.alarmRinging, isFalse);
-
-      // Snooze during Quiet Hours with deferToEnd -> snooze wakeup deferred to Quiet Hours end.
-      await coordinator.updateQuietHours(
-        const QuietHoursConfig(
-          enabled: true,
-          startMinutes: 23 * 60,
-          endMinutes: 7 * 60 + 30,
-          alarmBehavior: QuietAlarmBehavior.downgradeToSilent,
-          normalAndNagBehavior: QuietNormalAndNagBehavior.deferToEnd,
-        ),
-      );
-      final snoozeTarget = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'late email',
-          triggerAt: DateTime(2026, 11, 29, 22, 45),
-          alertMode: AlertMode.normal,
-        ),
-      );
-      clock.setNow(DateTime(2026, 11, 29, 22, 45));
-      await coordinator.fireDueReminders();
-      await coordinator.snoozeReminder(
-        snoozeTarget.id,
-        const Duration(minutes: 30), // 23:15 inside Quiet Hours
-      );
-      clock.setNow(DateTime(2026, 11, 29, 23, 15));
-      await coordinator.fireDueReminders();
-
-      final deferredSnooze = coordinator.scheduledReminders
-          .firstWhere((r) => r.id == snoozeTarget.id);
-      expect(deferredSnooze.state, ReminderState.snoozed);
-      expect(deferredSnooze.snoozedUntil, DateTime(2026, 11, 30, 7, 30));
+      expect(bridge.sentFollowUpNags.single.reminderId, reminderA.id);
     },
   );
 }

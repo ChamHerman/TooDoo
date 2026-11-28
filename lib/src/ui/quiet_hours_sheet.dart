@@ -4,6 +4,7 @@ import '../application/reminder_coordinator.dart';
 import '../domain/quiet_hours.dart';
 import '../domain/schedule_rule.dart';
 import 'retro_controls.dart';
+import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
 /// Interactive bottom sheet for configuring global [QuietHoursConfig].
@@ -27,14 +28,10 @@ class _QuietHoursSheetState extends State<QuietHoursSheet> {
 
   Future<void> _pickMinutes(bool isStart) async {
     final current = isStart ? _config.startMinutes : _config.endMinutes;
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay(hour: current ~/ 60, minute: current % 60),
-    );
-    if (picked == null || !mounted) {
+    final minutes = await pickMinutesOfDay(context, current);
+    if (minutes == null || !mounted) {
       return;
     }
-    final minutes = (picked.hour * 60) + picked.minute;
     setState(() {
       _config = isStart
           ? _config.copyWith(startMinutes: minutes)
@@ -74,29 +71,13 @@ class _QuietHoursSheetState extends State<QuietHoursSheet> {
               ),
             ),
             const SizedBox(height: 12),
-            Container(
-              decoration: BoxDecoration(
-                color: TooDooColors.surfaceElevated,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: TooDooColors.border),
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Enable Quiet Hours',
-                    style: TextStyle(color: TooDooColors.textPrimary),
-                  ),
-                  Switch(
-                    key: const Key('quiet_hours_enabled_switch'),
-                    value: _config.enabled,
-                    activeThumbColor: accent,
-                    onChanged: (v) =>
-                        setState(() => _config = _config.copyWith(enabled: v)),
-                  ),
-                ],
-              ),
+            RetroSwitchCard(
+              switchKey: const Key('quiet_hours_enabled_switch'),
+              label: 'Enable Quiet Hours',
+              value: _config.enabled,
+              activeColor: accent,
+              onChanged: (v) =>
+                  setState(() => _config = _config.copyWith(enabled: v)),
             ),
             const SizedBox(height: 10),
             Row(
