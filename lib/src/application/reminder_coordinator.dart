@@ -158,6 +158,7 @@ class ReminderCoordinator extends ChangeNotifier {
     return _enqueue(() async {
       _platformBridge.setNotificationTapHandler(_handleTapFromBridge);
       _platformBridge.setHealthCheckChangedHandler(() => refreshHealthCheck());
+      _platformBridge.setDatabaseChangedHandler(syncFromDatabase);
       _quietHours = await _repository.loadQuietHours();
       _preferences = await _repository.loadPreferences();
       await _refreshHealthCheckLocked(notify: false);
@@ -179,6 +180,19 @@ class ReminderCoordinator extends ChangeNotifier {
         await _fireDueRemindersLocked(notify: false);
       }
       notifyListeners();
+    });
+  }
+
+  /// Reloads state after background native shade actions or alarm receivers update SQLite.
+  Future<void> syncFromDatabase() {
+    return _enqueue(() async {
+      final previousTimeline = _timelineReminders;
+      _quietHours = await _repository.loadQuietHours();
+      _preferences = await _repository.loadPreferences();
+      await _reloadTimeline();
+      if (!_timelineStatesEqual(previousTimeline, _timelineReminders)) {
+        notifyListeners();
+      }
     });
   }
 

@@ -141,6 +141,7 @@ abstract interface class PlatformBridge {
     Future<void> Function(String reminderId)? handler,
   );
   void setHealthCheckChangedHandler(Future<void> Function()? handler);
+  void setDatabaseChangedHandler(Future<void> Function()? handler);
 }
 
 /// Default no-op platform bridge used before native Android channels attach.
@@ -189,6 +190,9 @@ class NoopPlatformBridge implements PlatformBridge {
 
   @override
   void setHealthCheckChangedHandler(Future<void> Function()? handler) {}
+
+  @override
+  void setDatabaseChangedHandler(Future<void> Function()? handler) {}
 }
 
 /// Hardware-backed secure storage contract for BYOK credentials.

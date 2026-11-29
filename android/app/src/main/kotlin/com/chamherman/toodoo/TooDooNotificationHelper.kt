@@ -11,6 +11,10 @@ import androidx.core.app.NotificationCompat
 /** Builds, posts, and cleanly cancels low-glare, privacy-aware Android notifications. */
 object TooDooNotificationHelper {
     private const val STICKY_DISMISS_REQUEST_CODE = 2003
+    private const val SHADE_STOP_REQUEST_CODE = 2010
+    private const val SHADE_DONE_REQUEST_CODE = 2011
+    private const val SHADE_SNOOZE_15M_REQUEST_CODE = 2012
+    private const val SHADE_SNOOZE_1H_REQUEST_CODE = 2013
 
     @Volatile
     private var initializedPackage: String? = null
@@ -104,7 +108,39 @@ object TooDooNotificationHelper {
             putExtra(TooDooContract.EXTRA_REMINDER_ID, reminderId)
         }
 
-    fun buildDueNotification(context: Context, payload: NotificationPayload): Notification {
+    fun buildShadeActionIntent(
+        context: Context,
+        action: String,
+        reminderId: String,
+    ): Intent =
+        Intent(context, NotificationActionReceiver::class.java).apply {
+            this.action = action
+            data = TooDooContract.reminderDataUri(reminderId)
+            identifier = reminderId
+            putExtra(TooDooContract.EXTRA_REMINDER_ID, reminderId)
+        }
+
+    private fun buildShadeAction(
+        context: Context,
+        requestCode: Int,
+        action: String,
+        label: String,
+        reminderId: String,
+    ): NotificationCompat.Action {
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            buildShadeActionIntent(context, action, reminderId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Action.Builder(0, label, pendingIntent).build()
+    }
+
+    fun buildDueNotification(
+        context: Context,
+        payload: NotificationPayload,
+        isRinging: Boolean = false,
+    ): Notification {
         ensureChannels(context)
         val isAlarm = payload.alertMode == TooDooStorageKeys.ALERT_ALARM
         val channelId = channelIdFor(
@@ -136,8 +172,8 @@ object TooDooNotificationHelper {
             .setContentTitle(contentTitle)
             .setContentText(payload.title)
             .setContentIntent(tapPendingIntent)
-            .setAutoCancel(!payload.sticky)
-            .setOngoing(payload.sticky)
+            .setAutoCancel(!payload.sticky && !isRinging)
+            .setOngoing(payload.sticky || isRinging)
             // Keep each silent reminder in its own group so AndroidX setSilent(true) does not merge into "silent".
             .setGroup("toodoo_${payload.reminderId}")
             .setSilent(payload.silent)
@@ -145,13 +181,52 @@ object TooDooNotificationHelper {
             .setPriority(
                 when {
                     payload.silent -> NotificationCompat.PRIORITY_LOW
-                    isAlarm -> NotificationCompat.PRIORITY_HIGH
+                    isAlarm || isRinging -> NotificationCompat.PRIORITY_HIGH
                     else -> NotificationCompat.PRIORITY_DEFAULT
                 },
             )
             .setCategory(
-                if (isAlarm) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER,
+                if (isAlarm || isRinging) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER,
             )
+
+        if (isRinging) {
+            builder.addAction(
+                buildShadeAction(
+                    context = context,
+                    requestCode = SHADE_STOP_REQUEST_CODE,
+                    action = NotificationActionReceiver.ACTION_STOP_ALARM,
+                    label = "Stop",
+                    reminderId = payload.reminderId,
+                ),
+            )
+        }
+        builder.addAction(
+            buildShadeAction(
+                context = context,
+                requestCode = SHADE_DONE_REQUEST_CODE,
+                action = NotificationActionReceiver.ACTION_DONE,
+                label = "Done",
+                reminderId = payload.reminderId,
+            ),
+        )
+        builder.addAction(
+            buildShadeAction(
+                context = context,
+                requestCode = SHADE_SNOOZE_15M_REQUEST_CODE,
+                action = NotificationActionReceiver.ACTION_SNOOZE_15M,
+                label = "+15m",
+                reminderId = payload.reminderId,
+            ),
+        )
+        builder.addAction(
+            buildShadeAction(
+                context = context,
+                requestCode = SHADE_SNOOZE_1H_REQUEST_CODE,
+                action = NotificationActionReceiver.ACTION_SNOOZE_1H,
+                label = "+1h",
+                reminderId = payload.reminderId,
+            ),
+        )
 
         if (payload.sticky) {
             val deletePendingIntent = PendingIntent.getBroadcast(

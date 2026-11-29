@@ -34,9 +34,15 @@ class TooDooPlatformChannelHandler(
             handleMethodCall(call, result)
         }
         platformChannel = channel
+        TooDooNativeSyncBus.setListener {
+            if (dartChannelReady) {
+                platformChannel?.invokeMethod("onDatabaseUpdated", null)
+            }
+        }
     }
 
     fun detachChannel() {
+        TooDooNativeSyncBus.setListener(null)
         platformChannel?.setMethodCallHandler(null)
         platformChannel = null
         dartChannelReady = false
@@ -94,14 +100,21 @@ class TooDooPlatformChannelHandler(
                 }
                 "startAlarmAlert" -> {
                     val payload = NotificationPayload.fromMap(call.argsMap())
-                    if (!payload.sticky) {
+                    if (!payload.silent) {
+                        TooDooAlarmPlaybackService.startAlarm(context, payload)
+                    } else if (!payload.sticky) {
                         TooDooNotificationHelper.postNotification(context, payload)
                     }
                     result.success(null)
                 }
-                "cancelNotification",
                 "stopAlarmAlert" -> {
-                    TooDooNotificationHelper.cancelNotification(context, call.requireReminderId())
+                    TooDooAlarmPlaybackService.stopReminder(context, call.requireReminderId())
+                    result.success(null)
+                }
+                "cancelNotification" -> {
+                    val id = call.requireReminderId()
+                    TooDooAlarmPlaybackService.stopReminder(context, id)
+                    TooDooNotificationHelper.cancelNotification(context, id)
                     result.success(null)
                 }
                 "getHealthCheckStatus" -> {

@@ -13,6 +13,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   final MethodChannel _channel;
   Future<void> Function(String reminderId)? _tapHandler;
   Future<void> Function()? _healthCheckChangedHandler;
+  Future<void> Function()? _databaseChangedHandler;
   String? _bufferedTapReminderId;
 
   Future<dynamic> _handleIncomingCall(MethodCall call) async {
@@ -28,6 +29,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       }
     } else if (call.method == 'onHealthCheckChanged') {
       await _healthCheckChangedHandler?.call();
+    } else if (call.method == 'onDatabaseUpdated') {
+      await _databaseChangedHandler?.call();
     }
     return null;
   }
@@ -136,5 +139,10 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   @override
   void setHealthCheckChangedHandler(Future<void> Function()? handler) {
     _healthCheckChangedHandler = handler;
+  }
+
+  @override
+  void setDatabaseChangedHandler(Future<void> Function()? handler) {
+    _databaseChangedHandler = handler;
   }
 }

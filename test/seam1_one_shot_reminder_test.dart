@@ -119,6 +119,9 @@ class RecordingPlatformBridge implements PlatformBridge {
 
   @override
   void setHealthCheckChangedHandler(Future<void> Function()? handler) {}
+
+  @override
+  void setDatabaseChangedHandler(Future<void> Function()? handler) {}
 }
 
 void main() {

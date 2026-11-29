@@ -3,6 +3,7 @@ package com.chamherman.toodoo
 import android.content.Context
 import java.time.Instant
 import java.time.ZoneId
+import java.util.UUID
 
 private data class ReconcilePlan(
     val postPayload: NotificationPayload? = null,
@@ -574,6 +575,235 @@ object TooDooNativeReconciler {
         vibrationOnly = prefs.vibrationOnly,
         maskOnLockScreen = prefs.maskLockScreen,
     )
+
+    fun silenceAlarmAfterTimeout(
+        context: Context,
+        store: TooDooNativeStore,
+        reminderId: String,
+        nowMillis: Long = TooDooClockProvider.nowMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): NotificationPayload? {
+        val plan = store.runInTransaction {
+            val reminder = store.loadReminder(reminderId) ?: return@runInTransaction ReconcilePlan()
+            if (reminder.state != TooDooStorageKeys.STATE_DUE) {
+                return@runInTransaction ReconcilePlan(cancelAllForReminder = false)
+            }
+            val prefs = store.loadPreferences()
+            val quietHours = store.loadQuietHours()
+            val inQuiet = quietHours.isActiveAt(nowMillis, zoneId)
+            val resolvedNextNag =
+                reminder.nextNagAtMillis?.takeIf { it > nowMillis }
+                    ?: computeInitialNextNagAt(reminder, quietHours, inQuiet, nowMillis, zoneId)
+
+            val updated = reminder.copy(
+                alarmRinging = false,
+                nextNagAtMillis = resolvedNextNag,
+                updatedAtMillis = nowMillis,
+            )
+            store.upsertReminder(updated)
+
+            val hasFutureTrigger =
+                (updated.nextOccurrenceAtMillis != null && updated.nextOccurrenceAtMillis > nowMillis) ||
+                    (updated.nextNagAtMillis != null && updated.nextNagAtMillis > nowMillis)
+            val payload = if (updated.sticky) {
+                buildNotificationPayload(updated, prefs, silent = true)
+            } else {
+                null
+            }
+            ReconcilePlan(
+                postPayload = payload,
+                nextTriggerReminder = updated.takeIf { hasFutureTrigger },
+                prefs = prefs,
+            )
+        }
+        plan.nextTriggerReminder?.let { row ->
+            if (row.nextTriggerAtMillis > nowMillis) {
+                TooDooAlarmScheduler.scheduleTrigger(context, triggerRequestFromRow(row, plan.prefs))
+            }
+        }
+        return plan.postPayload
+    }
+
+    fun completeFromShade(
+        context: Context,
+        store: TooDooNativeStore,
+        reminderId: String,
+        nowMillis: Long = TooDooClockProvider.nowMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ) {
+        val plan = store.runInTransaction {
+            val existing = store.loadReminder(reminderId)
+            if (existing == null || existing.state in setOf(
+                    TooDooStorageKeys.STATE_COMPLETED,
+                    TooDooStorageKeys.STATE_ARCHIVED,
+                    TooDooStorageKeys.STATE_DELETED,
+                )
+            ) {
+                return@runInTransaction ReconcilePlan(cancelAllForReminder = true)
+            }
+            val prefs = store.loadPreferences()
+            val open = store.findOpenOccurrence(reminderId)
+            if (open != null) {
+                store.upsertOccurrence(
+                    open.copy(
+                        resolvedAtMillis = nowMillis,
+                        resolution = "completed",
+                    ),
+                )
+            }
+
+            val rule = store.loadScheduleRule(reminderId)
+            if (existing.kind == TooDooStorageKeys.KIND_RECURRING && rule != null) {
+                var updatedRule = if (open == null) {
+                    val bumped = rule.copy(issuedOccurrences = rule.issuedOccurrences + 1)
+                    store.upsertOccurrence(
+                        NativeOccurrenceRow(
+                            id = UUID.randomUUID().toString(),
+                            reminderId = existing.id,
+                            scheduledForMillis = existing.scheduledAtMillis,
+                            firedAtMillis = nowMillis,
+                            resolvedAtMillis = nowMillis,
+                            resolution = "completed",
+                            missedCount = 1,
+                        ),
+                    )
+                    bumped
+                } else {
+                    rule
+                }
+
+                val nextTrigger: Long? = when {
+                    updatedRule.anchorMode != TooDooStorageKeys.ANCHOR_FIXED_CLOCK ->
+                        TooDooScheduleCalculator.computeNextTrigger(
+                            anchorMillis = nowMillis,
+                            rule = updatedRule,
+                            totalIssuedCount = updatedRule.issuedOccurrences,
+                            zoneId = zoneId,
+                        )
+                    existing.state == TooDooStorageKeys.STATE_SCHEDULED ->
+                        TooDooScheduleCalculator.computeNextTrigger(
+                            anchorMillis = existing.scheduledAtMillis,
+                            rule = updatedRule,
+                            totalIssuedCount = updatedRule.issuedOccurrences,
+                            zoneId = zoneId,
+                        )
+                    else -> {
+                        val candidate = existing.nextOccurrenceAtMillis
+                        if (candidate == null || candidate > nowMillis) {
+                            candidate
+                        } else {
+                            val progression = TooDooScheduleCalculator.advanceCoalescedSlots(
+                                startSlotMillis = candidate,
+                                rule = updatedRule,
+                                initialMissed = 0,
+                                initialIssued = updatedRule.issuedOccurrences,
+                                nowMillis = nowMillis,
+                                quietHours = null,
+                                zoneId = zoneId,
+                            )
+                            updatedRule = updatedRule.copy(issuedOccurrences = progression.issuedCount)
+                            progression.nextFutureMillis
+                        }
+                    }
+                }
+
+                if (nextTrigger == null) {
+                    val completed = existing.copy(
+                        state = TooDooStorageKeys.STATE_COMPLETED,
+                        snoozedUntilMillis = null,
+                        nextOccurrenceAtMillis = null,
+                        missedCount = 0,
+                        nagsSentCount = 0,
+                        nextNagAtMillis = null,
+                        alarmRinging = false,
+                        updatedAtMillis = nowMillis,
+                    )
+                    store.upsertReminder(completed, updatedRule)
+                    return@runInTransaction ReconcilePlan(cancelAllForReminder = true)
+                }
+
+                val rescheduled = existing.copy(
+                    state = TooDooStorageKeys.STATE_SCHEDULED,
+                    scheduledAtMillis = nextTrigger,
+                    snoozedUntilMillis = null,
+                    nextOccurrenceAtMillis = null,
+                    missedCount = 0,
+                    nagsSentCount = 0,
+                    nextNagAtMillis = null,
+                    alarmRinging = false,
+                    updatedAtMillis = nowMillis,
+                )
+                store.upsertReminder(rescheduled, updatedRule)
+                return@runInTransaction ReconcilePlan(nextTriggerReminder = rescheduled, prefs = prefs)
+            }
+
+            val completed = existing.copy(
+                state = TooDooStorageKeys.STATE_COMPLETED,
+                snoozedUntilMillis = null,
+                nextOccurrenceAtMillis = null,
+                missedCount = 0,
+                nagsSentCount = 0,
+                nextNagAtMillis = null,
+                alarmRinging = false,
+                updatedAtMillis = nowMillis,
+            )
+            store.upsertReminder(completed)
+            ReconcilePlan(cancelAllForReminder = true)
+        }
+
+        if (plan.cancelAllForReminder) {
+            TooDooAlarmScheduler.cancelTrigger(context, reminderId)
+            TooDooNotificationHelper.cancelNotification(context, reminderId)
+            return
+        }
+        plan.nextTriggerReminder?.let { row ->
+            if (row.nextTriggerAtMillis > nowMillis) {
+                TooDooAlarmScheduler.scheduleTrigger(context, triggerRequestFromRow(row, plan.prefs))
+            }
+        }
+    }
+
+    fun snoozeFromShade(
+        context: Context,
+        store: TooDooNativeStore,
+        reminderId: String,
+        durationMillis: Long,
+        nowMillis: Long = TooDooClockProvider.nowMillis(),
+    ) {
+        if (durationMillis <= 0L) return
+        val plan = store.runInTransaction {
+            val existing = store.loadReminder(reminderId)
+            if (existing == null || existing.state in setOf(
+                    TooDooStorageKeys.STATE_COMPLETED,
+                    TooDooStorageKeys.STATE_ARCHIVED,
+                    TooDooStorageKeys.STATE_DELETED,
+                )
+            ) {
+                return@runInTransaction ReconcilePlan(cancelAllForReminder = true)
+            }
+            val prefs = store.loadPreferences()
+            val snoozed = existing.copy(
+                state = TooDooStorageKeys.STATE_SNOOZED,
+                snoozedUntilMillis = nowMillis + durationMillis,
+                nagsSentCount = 0,
+                nextNagAtMillis = null,
+                alarmRinging = false,
+                updatedAtMillis = nowMillis,
+            )
+            store.upsertReminder(snoozed)
+            ReconcilePlan(nextTriggerReminder = snoozed, prefs = prefs)
+        }
+        if (plan.cancelAllForReminder) {
+            TooDooAlarmScheduler.cancelTrigger(context, reminderId)
+            TooDooNotificationHelper.cancelNotification(context, reminderId)
+            return
+        }
+        plan.nextTriggerReminder?.let { row ->
+            if (row.nextTriggerAtMillis > nowMillis) {
+                TooDooAlarmScheduler.scheduleTrigger(context, triggerRequestFromRow(row, plan.prefs))
+            }
+        }
+    }
 
     fun buildNotificationPayload(
         reminder: NativeReminderRow,

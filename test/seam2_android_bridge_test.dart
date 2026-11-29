@@ -52,11 +52,15 @@ void main() {
 
     final receivedTaps = <String>[];
     var healthCallbacks = 0;
+    var dbSyncCallbacks = 0;
     bridge.setNotificationTapHandler((id) async {
       receivedTaps.add(id);
     });
     bridge.setHealthCheckChangedHandler(() async {
       healthCallbacks += 1;
+    });
+    bridge.setDatabaseChangedHandler(() async {
+      dbSyncCallbacks += 1;
     });
     expect(receivedTaps, ['rem-buffered']);
 
@@ -144,8 +148,17 @@ void main() {
           ),
           (_) {},
         );
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('onDatabaseUpdated', null),
+          ),
+          (_) {},
+        );
     expect(receivedTaps, ['rem-buffered', 'rem-live']);
     expect(healthCallbacks, 1);
+    expect(dbSyncCallbacks, 1);
   });
 
   testWidgets(

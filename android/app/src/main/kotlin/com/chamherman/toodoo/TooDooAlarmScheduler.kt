@@ -119,7 +119,16 @@ class AlarmTriggerReceiver : BroadcastReceiver() {
                 fallbackPayload
             }
             if (payloadToPost != null) {
-                TooDooStickyGuard.postIfNotCancelled(context, startGen, payloadToPost)
+                if (payloadToPost.alertMode == TooDooStorageKeys.ALERT_ALARM && !payloadToPost.silent) {
+                    if (TooDooStickyGuard.generationFor(context, payloadToPost.reminderId) == startGen) {
+                        TooDooAlarmPlaybackService.startAlarm(context, payloadToPost)
+                    }
+                } else {
+                    TooDooStickyGuard.postIfNotCancelled(context, startGen, payloadToPost)
+                }
+            }
+            if (store != null) {
+                TooDooNativeSyncBus.notifyDatabaseChanged()
             }
         }
     }
