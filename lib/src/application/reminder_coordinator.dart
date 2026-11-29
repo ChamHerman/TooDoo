@@ -14,7 +14,9 @@ import '../domain/speech_contracts.dart';
 import '../domain/quiet_hours.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
+import '../domain/scoped_assistant.dart';
 import 'backup_service.dart';
+import 'scoped_assistant_service.dart';
 
 /// Snapshot of resolved [History] records for UI presentation.
 class HistorySnapshot {
@@ -616,6 +618,122 @@ class ReminderCoordinator extends ChangeNotifier {
           ),
         );
     }
+  }
+
+  /// Sends a scoped, aggregate-count-only prompt turn to the configured BYOK AI
+  /// client and resolves any filters locally against SQLite.
+  Future<AssistantTurnOutcome> submitAiAssistantPrompt({
+    required String prompt,
+    required List<AssistantHistoryMessage> history,
+    required int clarificationTurnsUsed,
+  }) async {
+    final allReminders = await _repository.listAllReminders();
+    return ScopedAssistantService.runTurn(
+      prompt: prompt,
+      history: history,
+      clarificationTurnsUsed: clarificationTurnsUsed,
+      byokConfig: _byokConfig,
+      byokCredentials: _byokCredentials,
+      allReminders: allReminders,
+      preferences: _preferences,
+      clock: _clock,
+      platformBridge: _platformBridge,
+      httpClient: _assistantHttpClient,
+    );
+  }
+
+  /// Executes a user-confirmed [AssistantPendingAction] across matched Reminders.
+  Future<List<Reminder>> executeConfirmedAssistantAction(
+    AssistantPendingAction action,
+  ) async {
+    if (action.isCreate) {
+      final draft = action.createDraft;
+      if (draft == null) {
+        throw ArgumentError('Create action requires a draft');
+      }
+      final saved = await confirmAssistantDraft(draft);
+      return [saved];
+    }
+
+    final mutated = <Reminder>[];
+    final now = _clock.now();
+    for (final target in action.targets) {
+      switch (action.type) {
+        case AssistantIntentType.snoozeReminder:
+          mutated.add(
+            await snoozeReminder(
+              target.id,
+              action.snoozeDuration ?? const Duration(minutes: 15),
+            ),
+          );
+        case AssistantIntentType.completeReminder:
+          mutated.add(await completeReminder(target.id));
+        case AssistantIntentType.archiveReminder:
+          mutated.add(await archiveReminder(target.id));
+        case AssistantIntentType.deleteReminder:
+          mutated.add(await deleteReminder(target.id));
+        case AssistantIntentType.updateReminder:
+          final latest = (await findReminderById(target.id)) ?? target;
+          if (latest.kind == ReminderKind.recurring &&
+              latest.scheduleRule != null) {
+            mutated.add(
+              await updateRecurringSchedule(
+                id: latest.id,
+                input: RecurringScheduleInput(
+                  title: action.newTitle ?? latest.title,
+                  notes: latest.notes,
+                  firstTriggerAt: action.newTriggerAt ?? latest.scheduledAt,
+                  rule: latest.scheduleRule!,
+                  alertMode: action.newAlertMode ?? latest.alertMode,
+                  sticky: action.newSticky ?? latest.sticky,
+                  followUpNag: latest.followUpNag,
+                  timezoneAnchor: latest.timezoneAnchor,
+                ),
+              ),
+            );
+          } else if (action.newCountdownOffset != null) {
+            mutated.add(
+              await updateCountdownReminder(
+                id: latest.id,
+                input: CountdownReminderInput(
+                  title: action.newTitle ?? latest.title,
+                  notes: latest.notes,
+                  offset: action.newCountdownOffset!,
+                  alertMode: action.newAlertMode ?? latest.alertMode,
+                  sticky: action.newSticky ?? latest.sticky,
+                  followUpNag: latest.followUpNag,
+                ),
+              ),
+            );
+          } else {
+            final preserveTrigger =
+                action.newTriggerAt ??
+                (latest.snoozedUntil != null &&
+                        latest.snoozedUntil!.isAfter(now)
+                    ? latest.snoozedUntil!
+                    : latest.scheduledAt);
+            mutated.add(
+              await updateOneShotReminder(
+                id: latest.id,
+                input: OneShotReminderInput(
+                  title: action.newTitle ?? latest.title,
+                  notes: latest.notes,
+                  triggerAt: preserveTrigger,
+                  alertMode: action.newAlertMode ?? latest.alertMode,
+                  sticky: action.newSticky ?? latest.sticky,
+                  followUpNag: latest.followUpNag,
+                  timezoneAnchor: latest.timezoneAnchor,
+                ),
+              ),
+            );
+          }
+        case AssistantIntentType.createReminder:
+        case AssistantIntentType.queryReminders:
+        case AssistantIntentType.askClarification:
+          break;
+      }
+    }
+    return mutated;
   }
 
   /// Creates and schedules a one-shot exact-datetime [Reminder].

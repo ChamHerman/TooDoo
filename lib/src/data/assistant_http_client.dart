@@ -172,20 +172,7 @@ abstract final class ByokConnectionProbe {
       credentials.validate();
 
       final uri = EndpointUrlPolicy.buildChatCompletionsUri(baseUrl);
-      final headers = <String, String>{};
-      var hasAcceptHeader = false;
-      for (final entry in credentials.customHeaders.entries) {
-        if (entry.key.toLowerCase() == 'accept') {
-          hasAcceptHeader = true;
-        }
-        headers[entry.key] = entry.value;
-      }
-      if (!hasAcceptHeader) {
-        headers['Accept'] = 'application/json';
-      }
-      if (credentials.hasApiKey) {
-        headers['Authorization'] = 'Bearer ${credentials.apiKey.trim()}';
-      }
+      final headers = credentials.buildHttpHeaders();
 
       final response = await httpClient.postJson(
         uri: uri,

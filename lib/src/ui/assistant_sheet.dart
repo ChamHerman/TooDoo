@@ -7,26 +7,62 @@ import '../domain/assistant_models.dart';
 import '../domain/offline_quick_parser.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
+import '../domain/scoped_assistant.dart';
 import '../domain/speech_contracts.dart';
 import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
+/// Shared state label helper aligned with GLOSSARY.md capitalization.
+String _formatStateLabel(ReminderState state) {
+  switch (state) {
+    case ReminderState.scheduled:
+      return 'Scheduled';
+    case ReminderState.due:
+      return 'Due';
+    case ReminderState.snoozed:
+      return 'Snoozed';
+    case ReminderState.completed:
+      return 'Completed';
+    case ReminderState.archived:
+      return 'Archived';
+    case ReminderState.deleted:
+      return 'Deleted';
+  }
+}
+
 /// Typed navigation result returned when closing [AssistantSheet].
 class AssistantSheetResult {
   const AssistantSheetResult.confirmed(Reminder this.savedReminder)
-    : draftToEdit = null;
+    : draftToEdit = null,
+      existingToEdit = null,
+      actionSummary = null;
+
+  const AssistantSheetResult.actionCompleted(String this.actionSummary)
+    : savedReminder = null,
+      draftToEdit = null,
+      existingToEdit = null;
 
   const AssistantSheetResult.editInSheet(
     AssistantReminderDraft this.draftToEdit,
-  ) : savedReminder = null;
+  ) : savedReminder = null,
+      existingToEdit = null,
+      actionSummary = null;
+
+  const AssistantSheetResult.editExisting(Reminder this.existingToEdit)
+    : savedReminder = null,
+      draftToEdit = null,
+      actionSummary = null;
 
   final Reminder? savedReminder;
   final AssistantReminderDraft? draftToEdit;
+  final Reminder? existingToEdit;
+  final String? actionSummary;
 }
 
-/// Bottom sheet providing Assistant prompt editing, offline Quick-Parser
-/// previewing, and the mandatory 1-tap Confirmation Card before SQLite writes.
+/// Bottom sheet providing on-device STT dictation, Offline Quick-Parser,
+/// scoped BYOK AI refinement/queries/clarification, and mandatory 1-tap
+/// Confirmation Card gating before any SQLite write.
 class AssistantSheet extends StatefulWidget {
   const AssistantSheet({super.key, required this.coordinator});
 
@@ -38,15 +74,22 @@ class AssistantSheet extends StatefulWidget {
 
 class _AssistantSheetState extends State<AssistantSheet> {
   final TextEditingController _promptController = TextEditingController();
+  final List<AssistantHistoryMessage> _conversationHistory = [];
   StreamSubscription<SpeechEvent>? _speechSubscription;
   SpeechStatus _speechStatus = SpeechStatus.idle;
   String? _speechMessage;
   bool _micActionInFlight = false;
   bool _acceptingSpeechTranscripts = false;
   int _speechEventSeq = 0;
-  AssistantReminderDraft? _draft;
+
+  AssistantPendingAction? _pendingAction;
+  AssistantQuerySummary? _querySummary;
+  AssistantClarificationPrompt? _clarification;
+  AssistantReminderDraft? _manualHandoffDraft;
+  int _clarificationTurnsUsed = 0;
   bool _stickyManuallyToggled = false;
   String? _statusNote;
+  bool _thinking = false;
   bool _saving = false;
 
   @override
@@ -86,13 +129,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
           text: incoming,
           selection: TextSelection.collapsed(offset: incoming.length),
         );
-        final currentDraft = _draft;
-        final normalized = incoming.replaceAll(RegExp(r'\s+'), ' ');
-        if (currentDraft != null &&
-            normalized != currentDraft.sourceTranscript) {
-          _draft = null;
-          _stickyManuallyToggled = false;
-        }
+        _invalidateStaleResultsForPrompt(incoming);
         if (event.isFinal) {
           _statusNote = null;
           _acceptingSpeechTranscripts = false;
@@ -105,8 +142,20 @@ class _AssistantSheetState extends State<AssistantSheet> {
     });
   }
 
+  void _invalidateStaleResultsForPrompt(String rawPrompt) {
+    final normalized = rawPrompt.trim().replaceAll(RegExp(r'\s+'), ' ');
+    final pending = _pendingAction;
+    if (pending != null && normalized != pending.sourcePrompt) {
+      _pendingAction = null;
+      _stickyManuallyToggled = false;
+    }
+    _querySummary = null;
+    _clarification = null;
+    _manualHandoffDraft = null;
+  }
+
   Future<void> _toggleMicrophone() async {
-    if (_saving || _micActionInFlight) {
+    if (_saving || _thinking || _micActionInFlight) {
       return;
     }
     _micActionInFlight = true;
@@ -160,38 +209,68 @@ class _AssistantSheetState extends State<AssistantSheet> {
         unawaited(widget.coordinator.speechBridge.stopListening());
       }
     }
-    final currentDraft = _draft;
     final normalized = value.trim().replaceAll(RegExp(r'\s+'), ' ');
-    final clearDraft =
-        currentDraft != null && normalized != currentDraft.sourceTranscript;
-    if (wasListening || clearDraft) {
+    final hasActiveResult =
+        _pendingAction != null ||
+        _querySummary != null ||
+        _clarification != null ||
+        _manualHandoffDraft != null;
+    final clearAction =
+        _pendingAction != null && normalized != _pendingAction!.sourcePrompt;
+    if (wasListening || hasActiveResult || clearAction) {
       setState(() {
         if (wasListening) {
           _speechStatus = SpeechStatus.idle;
         }
-        if (clearDraft) {
-          _draft = null;
-          _stickyManuallyToggled = false;
-          _statusNote = null;
-        }
+        _invalidateStaleResultsForPrompt(value);
+        _statusNote = null;
       });
     }
   }
 
-  void _parseCurrentInput() {
+  Future<void> _parseCurrentInput() async {
     final result = OfflineQuickParser.parse(
       _promptController.text,
       now: widget.coordinator.currentTime,
       defaults: widget.coordinator.preferences,
     );
+    if (result.draft != null) {
+      setState(() {
+        _pendingAction = AssistantPendingAction.createDraft(result.draft!);
+        _querySummary = null;
+        _clarification = null;
+        _manualHandoffDraft = null;
+        _stickyManuallyToggled = result.draft!.hasExplicitSticky;
+        _statusNote = null;
+      });
+      return;
+    }
+
+    if (widget.coordinator.byokConfig.isConfigured &&
+        _promptController.text.trim().isNotEmpty) {
+      await _runAiTurn(_promptController.text);
+      return;
+    }
+
     setState(() {
-      _draft = result.draft;
-      _stickyManuallyToggled = result.draft?.hasExplicitSticky ?? false;
+      _pendingAction = null;
+      _querySummary = null;
+      _clarification = null;
+      _manualHandoffDraft = null;
+      _stickyManuallyToggled = false;
       _statusNote = result.hint;
     });
   }
 
-  void _handleRefineWithAi() {
+  Future<void> _handleRefineWithAi() async {
+    if (_saving || _thinking) {
+      return;
+    }
+    if (widget.coordinator.byokConfig.isConfigured) {
+      await _runAiTurn(_promptController.text);
+      return;
+    }
+
     final quick = OfflineQuickParser.parse(
       _promptController.text,
       now: widget.coordinator.currentTime,
@@ -199,7 +278,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
     );
     if (quick.draft != null) {
       setState(() {
-        _draft = quick.draft;
+        _pendingAction = AssistantPendingAction.createDraft(quick.draft!);
+        _querySummary = null;
+        _clarification = null;
+        _manualHandoffDraft = null;
         _stickyManuallyToggled = quick.draft!.hasExplicitSticky;
         _statusNote = null;
       });
@@ -210,9 +292,71 @@ class _AssistantSheetState extends State<AssistantSheet> {
     });
   }
 
-  Future<void> _confirmDraft() async {
-    final draft = _draft;
-    if (draft == null || _saving) {
+  Future<void> _selectClarificationChip(String chip) async {
+    if (_thinking || _saving) {
+      return;
+    }
+    final activeQuestion = _clarification?.question;
+    if (activeQuestion != null) {
+      _conversationHistory.add(
+        AssistantHistoryMessage(role: 'assistant', content: activeQuestion),
+      );
+    }
+    _conversationHistory.add(
+      AssistantHistoryMessage(role: 'user', content: chip),
+    );
+    _clarificationTurnsUsed += 1;
+    await _runAiTurn(
+      '${_promptController.text.trim()} ($chip)',
+      fromClarificationChip: true,
+    );
+  }
+
+  Future<void> _runAiTurn(
+    String promptText, {
+    bool fromClarificationChip = false,
+  }) async {
+    if (_thinking || _saving) {
+      return;
+    }
+    if (!fromClarificationChip) {
+      _conversationHistory.clear();
+      _clarificationTurnsUsed = 0;
+    }
+    setState(() {
+      _thinking = true;
+      _statusNote = null;
+      _pendingAction = null;
+      _querySummary = null;
+      _clarification = null;
+      _manualHandoffDraft = null;
+    });
+
+    final outcome = await widget.coordinator.submitAiAssistantPrompt(
+      prompt: promptText,
+      history: List.unmodifiable(_conversationHistory),
+      clarificationTurnsUsed: _clarificationTurnsUsed,
+    );
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _thinking = false;
+      _pendingAction = outcome.pendingAction;
+      _stickyManuallyToggled =
+          outcome.pendingAction?.createDraft?.hasExplicitSticky ?? false;
+      _querySummary = outcome.querySummary;
+      _clarification = outcome.clarification;
+      _manualHandoffDraft = outcome.manualHandoffRequired
+          ? outcome.manualHandoffDraft
+          : null;
+      _statusNote = outcome.errorMessage;
+    });
+  }
+
+  Future<void> _confirmPendingAction() async {
+    final action = _pendingAction;
+    if (action == null || _saving) {
       return;
     }
     setState(() {
@@ -220,9 +364,18 @@ class _AssistantSheetState extends State<AssistantSheet> {
       _statusNote = null;
     });
     try {
-      final saved = await widget.coordinator.confirmAssistantDraft(draft);
+      final results = await widget.coordinator.executeConfirmedAssistantAction(
+        action,
+      );
       if (!mounted) return;
-      Navigator.of(context).pop(AssistantSheetResult.confirmed(saved));
+      if (action.isCreate && results.isNotEmpty) {
+        Navigator.of(context)
+            .pop(AssistantSheetResult.confirmed(results.first));
+      } else {
+        Navigator.of(
+          context,
+        ).pop(AssistantSheetResult.actionCompleted(action.describeHeadline()));
+      }
     } on ArgumentError catch (err) {
       if (!mounted) return;
       setState(() {
@@ -233,8 +386,20 @@ class _AssistantSheetState extends State<AssistantSheet> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _statusNote = 'Could not save Reminder: $err';
+        _statusNote = 'Could not apply action: $err';
       });
+    }
+  }
+
+  void _openEditInSheetForAction(AssistantPendingAction action) {
+    if (action.isCreate && action.createDraft != null) {
+      Navigator.of(context)
+          .pop(AssistantSheetResult.editInSheet(action.createDraft!));
+      return;
+    }
+    if (action.targets.isNotEmpty) {
+      Navigator.of(context)
+          .pop(AssistantSheetResult.editExisting(action.targets.first));
     }
   }
 
@@ -242,6 +407,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final aiConfigured = widget.coordinator.byokConfig.isConfigured;
 
     return Container(
       key: const Key('assistant_sheet'),
@@ -271,6 +437,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 Text(
                   _speechStatus == SpeechStatus.listening
                       ? 'On-Device STT · Listening'
+                      : aiConfigured
+                      ? 'On-Device STT · Scoped BYOK'
                       : 'On-Device STT & Quick-Parser',
                   style: TooDooTheme.monoNumeric.copyWith(
                     fontSize: 11,
@@ -296,7 +464,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
                     onSubmitted: (_) => _parseCurrentInput(),
                     decoration: const InputDecoration(
                       labelText: 'Describe a Reminder or shortcut',
-                      hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "call mom tomorrow"',
+                      hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "what is due?"',
                     ),
                   ),
                 ),
@@ -306,7 +474,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
                   tooltip: _speechStatus == SpeechStatus.listening
                       ? 'Stop dictation'
                       : 'Dictate on-device',
-                  onPressed: _saving ? null : _toggleMicrophone,
+                  onPressed: (_saving || _thinking) ? null : _toggleMicrophone,
                   style: IconButton.styleFrom(
                     backgroundColor: _speechStatus == SpeechStatus.listening
                         ? TooDooColors.urgencyCoral.withValues(alpha: 0.22)
@@ -388,19 +556,23 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 Expanded(
                   child: FilledButton(
                     key: const Key('assistant_parse_button'),
-                    onPressed: _saving ? null : _parseCurrentInput,
+                    onPressed: (_saving || _thinking)
+                        ? null
+                        : _parseCurrentInput,
                     child: const Text('Preview'),
                   ),
                 ),
                 const SizedBox(width: 8),
                 OutlinedButton(
                   key: const Key('assistant_refine_ai_button'),
-                  onPressed: _saving ? null : _handleRefineWithAi,
+                  onPressed: (_saving || _thinking)
+                      ? null
+                      : _handleRefineWithAi,
                   style: OutlinedButton.styleFrom(
                     foregroundColor: TooDooColors.textPrimary,
                     side: const BorderSide(color: TooDooColors.border),
                   ),
-                  child: const Text('Refine with AI'),
+                  child: Text(_thinking ? 'Thinking...' : 'Refine with AI'),
                 ),
               ],
             ),
@@ -415,36 +587,149 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 ),
               ),
             ],
-            if (_draft != null) ...[
+            if (_manualHandoffDraft != null) ...[
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton(
+                  key: const Key('assistant_manual_handoff_button'),
+                  onPressed: () => Navigator.of(
+                    context,
+                  ).pop(AssistantSheetResult.editInSheet(_manualHandoffDraft!)),
+                  child: const Text('Edit in Sheet'),
+                ),
+              ),
+            ],
+            if (_clarification != null) ...[
+              const SizedBox(height: 12),
+              RetroSurfaceCard(
+                key: const Key('assistant_clarification_card'),
+                borderColor: accent.withValues(alpha: 0.6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      _clarification!.question,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: TooDooColors.textPrimary,
+                      ),
+                    ),
+                    if (_clarification!.quickReplyChips.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (
+                            var i = 0;
+                            i < _clarification!.quickReplyChips.length;
+                            i++
+                          )
+                            ActionChip(
+                              key: Key('assistant_clarification_chip_$i'),
+                              label: Text(_clarification!.quickReplyChips[i]),
+                              backgroundColor: TooDooColors.surfaceElevated,
+                              side: const BorderSide(
+                                color: TooDooColors.border,
+                              ),
+                              labelStyle: const TextStyle(
+                                fontSize: 12,
+                                color: TooDooColors.textPrimary,
+                              ),
+                              onPressed: _thinking
+                                  ? null
+                                  : () => _selectClarificationChip(
+                                      _clarification!.quickReplyChips[i],
+                                    ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+            if (_querySummary != null) ...[
+              const SizedBox(height: 12),
+              RetroSurfaceCard(
+                key: const Key('assistant_query_results_card'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      _querySummary!.summaryLabel,
+                      style: TooDooTheme.monoNumeric.copyWith(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: accent,
+                      ),
+                    ),
+                    for (final item in _querySummary!.matches.take(8)) ...[
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              item.title,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: TooDooColors.textPrimary,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '${_formatStateLabel(item.state)} · ${formatDateTimeStamp(item.nextOccurrenceAt ?? item.snoozedUntil ?? item.scheduledAt)}',
+                            style: TooDooTheme.monoNumeric.copyWith(
+                              fontSize: 10,
+                              color: TooDooColors.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+            if (_pendingAction != null) ...[
               const SizedBox(height: 12),
               _ConfirmationCard(
-                draft: _draft!,
+                action: _pendingAction!,
                 accent: accent,
                 saving: _saving,
                 onSelectAlertMode: (mode) {
+                  final draft = _pendingAction?.createDraft;
+                  if (draft == null) return;
                   setState(() {
-                    _draft = _draft!.withAlertMode(
-                      mode,
-                      widget.coordinator.preferences,
-                      preserveSticky: _stickyManuallyToggled,
+                    _pendingAction = _pendingAction!.withCreateDraft(
+                      draft.withAlertMode(
+                        mode,
+                        widget.coordinator.preferences,
+                        preserveSticky: _stickyManuallyToggled,
+                      ),
                     );
                   });
                 },
                 onToggleSticky: () {
+                  final draft = _pendingAction?.createDraft;
+                  if (draft == null) return;
                   setState(() {
                     _stickyManuallyToggled = true;
-                    _draft = _draft!.copyWith(
-                      sticky: !_draft!.sticky,
-                      hasExplicitSticky: true,
+                    _pendingAction = _pendingAction!.withCreateDraft(
+                      draft.copyWith(
+                        sticky: !draft.sticky,
+                        hasExplicitSticky: true,
+                      ),
                     );
                   });
                 },
-                onConfirm: _confirmDraft,
-                onEditInSheet: () =>
-                    Navigator.of(context)
-                        .pop(AssistantSheetResult.editInSheet(_draft!)),
+                onConfirm: _confirmPendingAction,
+                onEditInSheet: () => _openEditInSheetForAction(_pendingAction!),
                 onCancel: () => setState(() {
-                  _draft = null;
+                  _pendingAction = null;
                   _stickyManuallyToggled = false;
                   _statusNote =
                       'Draft canceled. Edit prompt and preview again.';
@@ -460,7 +745,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
 
 class _ConfirmationCard extends StatelessWidget {
   const _ConfirmationCard({
-    required this.draft,
+    required this.action,
     required this.accent,
     required this.saving,
     required this.onSelectAlertMode,
@@ -470,7 +755,7 @@ class _ConfirmationCard extends StatelessWidget {
     required this.onCancel,
   });
 
-  final AssistantReminderDraft draft;
+  final AssistantPendingAction action;
   final Color accent;
   final bool saving;
   final ValueChanged<AlertMode> onSelectAlertMode;
@@ -479,7 +764,7 @@ class _ConfirmationCard extends StatelessWidget {
   final VoidCallback onEditInSheet;
   final VoidCallback onCancel;
 
-  String _describeSchedule() {
+  String _describeSchedule(AssistantReminderDraft draft) {
     switch (draft.kind) {
       case ReminderKind.countdown:
         final parts = draft.countdownDisplayParts();
@@ -506,6 +791,7 @@ class _ConfirmationCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final draft = action.createDraft;
     return RetroSurfaceCard(
       key: const Key('assistant_confirmation_card'),
       borderColor: accent.withValues(alpha: 0.7),
@@ -525,7 +811,9 @@ class _ConfirmationCard extends StatelessWidget {
               ),
               const Spacer(),
               Text(
-                draft.sticky ? 'Sticky' : 'Dismissible',
+                draft != null
+                    ? (draft.sticky ? 'Sticky' : 'Dismissible')
+                    : '${action.targets.length} matched',
                 style: TooDooTheme.monoNumeric.copyWith(
                   fontSize: 10,
                   color: TooDooColors.textMuted,
@@ -535,7 +823,7 @@ class _ConfirmationCard extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            draft.title,
+            action.describeHeadline(),
             style: const TextStyle(
               fontSize: 15,
               fontWeight: FontWeight.w600,
@@ -543,50 +831,64 @@ class _ConfirmationCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 4),
-          Text(
-            _describeSchedule(),
-            style: TooDooTheme.monoNumeric.copyWith(
-              fontSize: 11,
-              color: TooDooColors.textMuted,
+          if (draft != null) ...[
+            Text(
+              _describeSchedule(draft),
+              style: TooDooTheme.monoNumeric.copyWith(
+                fontSize: 11,
+                color: TooDooColors.textMuted,
+              ),
             ),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: RetroTogglePill(
-                  key: const Key('confirmation_mode_normal'),
-                  label: 'Normal',
-                  selected: draft.alertMode == AlertMode.normal,
-                  activeColor: accent,
-                  fontSize: 11,
-                  onTap: () => onSelectAlertMode(AlertMode.normal),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: RetroTogglePill(
+                    key: const Key('confirmation_mode_normal'),
+                    label: 'Normal',
+                    selected: draft.alertMode == AlertMode.normal,
+                    activeColor: accent,
+                    fontSize: 11,
+                    onTap: () => onSelectAlertMode(AlertMode.normal),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: RetroTogglePill(
+                    key: const Key('confirmation_mode_alarm'),
+                    label: 'Alarm',
+                    selected: draft.alertMode == AlertMode.alarm,
+                    activeColor: TooDooColors.urgencyCoral,
+                    fontSize: 11,
+                    onTap: () => onSelectAlertMode(AlertMode.alarm),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: RetroTogglePill(
+                    key: const Key('confirmation_sticky_toggle'),
+                    label: 'Sticky',
+                    selected: draft.sticky,
+                    activeColor: accent,
+                    fontSize: 11,
+                    onTap: onToggleSticky,
+                  ),
+                ),
+              ],
+            ),
+          ] else ...[
+            for (final target in action.targets.take(5))
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  '• ${target.title} (${_formatStateLabel(target.state)})',
+                  style: TooDooTheme.monoNumeric.copyWith(
+                    fontSize: 11,
+                    color: TooDooColors.textMuted,
+                  ),
                 ),
               ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: RetroTogglePill(
-                  key: const Key('confirmation_mode_alarm'),
-                  label: 'Alarm',
-                  selected: draft.alertMode == AlertMode.alarm,
-                  activeColor: TooDooColors.urgencyCoral,
-                  fontSize: 11,
-                  onTap: () => onSelectAlertMode(AlertMode.alarm),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: RetroTogglePill(
-                  key: const Key('confirmation_sticky_toggle'),
-                  label: 'Sticky',
-                  selected: draft.sticky,
-                  activeColor: accent,
-                  fontSize: 11,
-                  onTap: onToggleSticky,
-                ),
-              ),
-            ],
-          ),
+          ],
           const SizedBox(height: 12),
           Row(
             children: [

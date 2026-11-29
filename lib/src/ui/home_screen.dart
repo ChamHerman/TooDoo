@@ -206,6 +206,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       showRetroSnackBar(context, 'Scheduled "${result.savedReminder!.title}"');
       return;
     }
+    if (result.actionSummary != null) {
+      showRetroSnackBar(context, result.actionSummary!);
+      return;
+    }
+    if (result.existingToEdit != null) {
+      await _openQuickCreate(context, existing: result.existingToEdit);
+      return;
+    }
     if (result.draftToEdit != null) {
       await _openQuickCreate(context, initialDraft: result.draftToEdit);
     }

@@ -387,6 +387,25 @@ class ByokCredentials {
     }
   }
 
+  /// Builds outgoing HTTP headers merging custom headers cleanly with Accept and Authorization.
+  Map<String, String> buildHttpHeaders() {
+    final headers = <String, String>{};
+    var hasAcceptHeader = false;
+    for (final entry in customHeaders.entries) {
+      if (entry.key.toLowerCase() == 'accept') {
+        hasAcceptHeader = true;
+      }
+      headers[entry.key] = entry.value;
+    }
+    if (!hasAcceptHeader) {
+      headers['Accept'] = 'application/json';
+    }
+    if (hasApiKey) {
+      headers['Authorization'] = 'Bearer ${apiKey.trim()}';
+    }
+    return headers;
+  }
+
   /// Parses `Header-Name: Value` lines into a validated header map without echoing raw input.
   static Map<String, String> parseCustomHeadersText(String raw) {
     final parsed = <String, String>{};
