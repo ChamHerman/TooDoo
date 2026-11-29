@@ -1,3 +1,4 @@
+import 'app_preferences.dart';
 import 'reminder.dart';
 import 'schedule_rule.dart';
 
@@ -17,6 +18,7 @@ class AssistantReminderDraft {
     this.followUpNag,
     this.timezoneAnchor = TimezoneAnchor.wallClock,
     this.sourceTranscript = '',
+    this.hasExplicitSticky = false,
     this.source = AssistantDraftSource.offlineQuickParser,
   });
 
@@ -30,7 +32,27 @@ class AssistantReminderDraft {
   final FollowUpNagConfig? followUpNag;
   final TimezoneAnchor timezoneAnchor;
   final String sourceTranscript;
+  final bool hasExplicitSticky;
   final AssistantDraftSource source;
+
+  /// Canonical hour/minute breakdown used when populating form controls.
+  ({int value, bool usesHours}) countdownDisplayParts() {
+    final mins = (countdownOffset?.inMinutes ?? 15).clamp(1, 10080);
+    final usesHours = mins >= 60 && mins % 60 == 0;
+    return (value: usesHours ? mins ~/ 60 : mins, usesHours: usesHours);
+  }
+
+  /// Resolves the initial `Alarm` vs `Normal` **Sticky** default when toggling mode.
+  AssistantReminderDraft withAlertMode(
+    AlertMode nextMode,
+    AppPreferences preferences, {
+    required bool preserveSticky,
+  }) {
+    return copyWith(
+      alertMode: nextMode,
+      sticky: preserveSticky ? sticky : preferences.defaultStickyFor(nextMode),
+    );
+  }
 
   AssistantReminderDraft copyWith({
     String? title,
@@ -43,6 +65,7 @@ class AssistantReminderDraft {
     FollowUpNagConfig? followUpNag,
     TimezoneAnchor? timezoneAnchor,
     String? sourceTranscript,
+    bool? hasExplicitSticky,
     AssistantDraftSource? source,
   }) {
     return AssistantReminderDraft(
@@ -56,6 +79,7 @@ class AssistantReminderDraft {
       followUpNag: followUpNag ?? this.followUpNag,
       timezoneAnchor: timezoneAnchor ?? this.timezoneAnchor,
       sourceTranscript: sourceTranscript ?? this.sourceTranscript,
+      hasExplicitSticky: hasExplicitSticky ?? this.hasExplicitSticky,
       source: source ?? this.source,
     );
   }

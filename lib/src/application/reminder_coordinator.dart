@@ -443,14 +443,16 @@ class ReminderCoordinator extends ChangeNotifier {
             ArgumentError('Recurring Schedule draft requires a ScheduleRule'),
           );
         }
-        final firstTrigger =
-            draft.triggerAt ??
-            ScheduleCalculator.computeNextTrigger(
-              anchorTime: _clock.now(),
-              rule: rule,
-              totalIssuedCount: 0,
-            ) ??
-            _clock.now();
+        final now = _clock.now();
+        final candidate = draft.triggerAt;
+        final firstTrigger = (candidate != null && !candidate.isBefore(now))
+            ? candidate
+            : (ScheduleCalculator.computeNextTrigger(
+                    anchorTime: now,
+                    rule: rule,
+                    totalIssuedCount: 0,
+                  ) ??
+                  now);
         return createRecurringSchedule(
           RecurringScheduleInput(
             title: cleanTitle,

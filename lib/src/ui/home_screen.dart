@@ -193,16 +193,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _openAssistant(BuildContext context) async {
-    final draftToEdit = await showModalBottomSheet<AssistantReminderDraft>(
+    final result = await showModalBottomSheet<AssistantSheetResult>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => AssistantSheet(coordinator: widget.coordinator),
     );
-    if (!context.mounted || draftToEdit == null) {
+    if (!context.mounted || result == null) {
       return;
     }
-    await _openQuickCreate(context, initialDraft: draftToEdit);
+    if (result.savedReminder != null) {
+      showRetroSnackBar(context, 'Scheduled "${result.savedReminder!.title}"');
+      return;
+    }
+    if (result.draftToEdit != null) {
+      await _openQuickCreate(context, initialDraft: result.draftToEdit);
+    }
   }
 
   List<Widget> _buildReminderSection({

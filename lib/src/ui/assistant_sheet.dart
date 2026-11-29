@@ -9,7 +9,20 @@ import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
 
-/// Bottom sheet providing tooled Assistant prompt editing, offline Quick-Parser
+/// Typed navigation result returned when closing [AssistantSheet].
+class AssistantSheetResult {
+  const AssistantSheetResult.confirmed(Reminder this.savedReminder)
+    : draftToEdit = null;
+
+  const AssistantSheetResult.editInSheet(
+    AssistantReminderDraft this.draftToEdit,
+  ) : savedReminder = null;
+
+  final Reminder? savedReminder;
+  final AssistantReminderDraft? draftToEdit;
+}
+
+/// Bottom sheet providing Assistant prompt editing, offline Quick-Parser
 /// previewing, and the mandatory 1-tap Confirmation Card before SQLite writes.
 class AssistantSheet extends StatefulWidget {
   const AssistantSheet({super.key, required this.coordinator});
@@ -23,6 +36,7 @@ class AssistantSheet extends StatefulWidget {
 class _AssistantSheetState extends State<AssistantSheet> {
   final TextEditingController _promptController = TextEditingController();
   AssistantReminderDraft? _draft;
+  bool _stickyManuallyToggled = false;
   String? _statusNote;
   bool _saving = false;
 
@@ -30,6 +44,21 @@ class _AssistantSheetState extends State<AssistantSheet> {
   void dispose() {
     _promptController.dispose();
     super.dispose();
+  }
+
+  void _onPromptChanged(String value) {
+    final currentDraft = _draft;
+    if (currentDraft == null) {
+      return;
+    }
+    final normalized = value.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (normalized != currentDraft.sourceTranscript) {
+      setState(() {
+        _draft = null;
+        _stickyManuallyToggled = false;
+        _statusNote = null;
+      });
+    }
   }
 
   void _parseCurrentInput() {
@@ -40,13 +69,27 @@ class _AssistantSheetState extends State<AssistantSheet> {
     );
     setState(() {
       _draft = result.draft;
+      _stickyManuallyToggled = result.draft?.hasExplicitSticky ?? false;
       _statusNote = result.hint;
     });
   }
 
   void _handleRefineWithAi() {
+    final quick = OfflineQuickParser.parse(
+      _promptController.text,
+      now: widget.coordinator.currentTime,
+      defaults: widget.coordinator.preferences,
+    );
+    if (quick.draft != null) {
+      setState(() {
+        _draft = quick.draft;
+        _stickyManuallyToggled = quick.draft!.hasExplicitSticky;
+        _statusNote = null;
+      });
+      return;
+    }
     setState(() {
-      _statusNote = 'AI refinement connects once a BYOK endpoint is configured in Settings; offline shortcuts like "in 20m", "every 2h", or "at 8pm" work immediately.';
+      _statusNote = 'BYOK AI refinement activates once configured in Settings; use offline shortcuts like "in 20m", "every 2h", "at 8pm", or "tomorrow".';
     });
   }
 
@@ -62,13 +105,18 @@ class _AssistantSheetState extends State<AssistantSheet> {
     try {
       final saved = await widget.coordinator.confirmAssistantDraft(draft);
       if (!mounted) return;
-      Navigator.of(context).pop();
-      showRetroSnackBar(context, 'Scheduled "${saved.title}"');
+      Navigator.of(context).pop(AssistantSheetResult.confirmed(saved));
     } on ArgumentError catch (err) {
       if (!mounted) return;
       setState(() {
         _saving = false;
         _statusNote = err.message?.toString() ?? 'Check draft time and title';
+      });
+    } on Object catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _statusNote = 'Could not save Reminder: $err';
       });
     }
   }
@@ -119,10 +167,11 @@ class _AssistantSheetState extends State<AssistantSheet> {
               maxLines: 3,
               minLines: 1,
               textInputAction: TextInputAction.done,
+              onChanged: _onPromptChanged,
               onSubmitted: (_) => _parseCurrentInput(),
               decoration: const InputDecoration(
                 labelText: 'Describe a Reminder or shortcut',
-                hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "call mom at 8pm"',
+                hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "call mom tomorrow"',
               ),
             ),
             const SizedBox(height: 10),
@@ -164,11 +213,31 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 draft: _draft!,
                 accent: accent,
                 saving: _saving,
-                onChanged: (updated) => setState(() => _draft = updated),
+                onSelectAlertMode: (mode) {
+                  setState(() {
+                    _draft = _draft!.withAlertMode(
+                      mode,
+                      widget.coordinator.preferences,
+                      preserveSticky: _stickyManuallyToggled,
+                    );
+                  });
+                },
+                onToggleSticky: () {
+                  setState(() {
+                    _stickyManuallyToggled = true;
+                    _draft = _draft!.copyWith(
+                      sticky: !_draft!.sticky,
+                      hasExplicitSticky: true,
+                    );
+                  });
+                },
                 onConfirm: _confirmDraft,
-                onEditInSheet: () => Navigator.of(context).pop(_draft),
+                onEditInSheet: () =>
+                    Navigator.of(context)
+                        .pop(AssistantSheetResult.editInSheet(_draft!)),
                 onCancel: () => setState(() {
                   _draft = null;
+                  _stickyManuallyToggled = false;
                   _statusNote =
                       'Draft canceled. Edit prompt and preview again.';
                 }),
@@ -186,7 +255,8 @@ class _ConfirmationCard extends StatelessWidget {
     required this.draft,
     required this.accent,
     required this.saving,
-    required this.onChanged,
+    required this.onSelectAlertMode,
+    required this.onToggleSticky,
     required this.onConfirm,
     required this.onEditInSheet,
     required this.onCancel,
@@ -195,7 +265,8 @@ class _ConfirmationCard extends StatelessWidget {
   final AssistantReminderDraft draft;
   final Color accent;
   final bool saving;
-  final ValueChanged<AssistantReminderDraft> onChanged;
+  final ValueChanged<AlertMode> onSelectAlertMode;
+  final VoidCallback onToggleSticky;
   final VoidCallback onConfirm;
   final VoidCallback onEditInSheet;
   final VoidCallback onCancel;
@@ -203,14 +274,12 @@ class _ConfirmationCard extends StatelessWidget {
   String _describeSchedule() {
     switch (draft.kind) {
       case ReminderKind.countdown:
-        final totalMin = draft.countdownOffset?.inMinutes ?? 15;
-        final offsetLabel = totalMin >= 60 && totalMin % 60 == 0
-            ? '${totalMin ~/ 60}h'
-            : '${totalMin}m';
+        final parts = draft.countdownDisplayParts();
+        final unitLabel = parts.usesHours ? 'h' : 'm';
         final fireLabel = draft.triggerAt != null
             ? ' · ${formatDateTimeStamp(draft.triggerAt!)}'
             : '';
-        return 'Countdown · In $offsetLabel$fireLabel';
+        return 'Countdown · In ${parts.value}$unitLabel$fireLabel';
       case ReminderKind.recurring:
         final rule = draft.scheduleRule;
         final unitLabel = switch (rule?.intervalUnit) {
@@ -278,33 +347,34 @@ class _ConfirmationCard extends StatelessWidget {
             children: [
               Expanded(
                 child: RetroTogglePill(
+                  key: const Key('confirmation_mode_normal'),
                   label: 'Normal',
                   selected: draft.alertMode == AlertMode.normal,
                   activeColor: accent,
                   fontSize: 11,
-                  onTap: () =>
-                      onChanged(draft.copyWith(alertMode: AlertMode.normal)),
+                  onTap: () => onSelectAlertMode(AlertMode.normal),
                 ),
               ),
               const SizedBox(width: 6),
               Expanded(
                 child: RetroTogglePill(
+                  key: const Key('confirmation_mode_alarm'),
                   label: 'Alarm',
                   selected: draft.alertMode == AlertMode.alarm,
                   activeColor: TooDooColors.urgencyCoral,
                   fontSize: 11,
-                  onTap: () =>
-                      onChanged(draft.copyWith(alertMode: AlertMode.alarm)),
+                  onTap: () => onSelectAlertMode(AlertMode.alarm),
                 ),
               ),
               const SizedBox(width: 6),
               Expanded(
                 child: RetroTogglePill(
+                  key: const Key('confirmation_sticky_toggle'),
                   label: 'Sticky',
                   selected: draft.sticky,
                   activeColor: accent,
                   fontSize: 11,
-                  onTap: () => onChanged(draft.copyWith(sticky: !draft.sticky)),
+                  onTap: onToggleSticky,
                 ),
               ),
             ],

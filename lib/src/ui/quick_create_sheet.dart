@@ -105,25 +105,34 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
           defaultTime.minute,
         );
 
-    final remainingMinutes = existing?.kind == ReminderKind.countdown
-        ? existing!.scheduledAt.difference(now).inMinutes.clamp(1, 10080)
-        : (draft?.countdownOffset?.inMinutes.clamp(1, 10080) ?? 15);
-    _countdownUsesHours =
-        _kind == ReminderKind.countdown &&
-        remainingMinutes >= 60 &&
-        remainingMinutes % 60 == 0;
-    final initialCountdownValue = _countdownUsesHours
-        ? remainingMinutes ~/ 60
-        : remainingMinutes;
+    final parts = draft != null
+        ? draft.countdownDisplayParts()
+        : (() {
+            final remainingMinutes = existing?.kind == ReminderKind.countdown
+                ? existing!.scheduledAt
+                      .difference(now)
+                      .inMinutes
+                      .clamp(1, 10080)
+                : 15;
+            final usesHours =
+                existing?.kind == ReminderKind.countdown &&
+                remainingMinutes >= 60 &&
+                remainingMinutes % 60 == 0;
+            return (
+              value: usesHours ? remainingMinutes ~/ 60 : remainingMinutes,
+              usesHours: usesHours,
+            );
+          })();
+    _countdownUsesHours = parts.usesHours;
     _countdownValueController = TextEditingController(
-      text: initialCountdownValue.toString(),
+      text: parts.value.toString(),
     );
 
     _alertMode =
         existing?.alertMode ?? draft?.alertMode ?? prefs.defaultAlertMode;
     _sticky =
         existing?.sticky ?? draft?.sticky ?? prefs.defaultStickyFor(_alertMode);
-    _stickyEditedManually = draft != null;
+    _stickyEditedManually = draft?.hasExplicitSticky ?? false;
   }
 
   void _selectAlertMode(AlertMode mode) {
