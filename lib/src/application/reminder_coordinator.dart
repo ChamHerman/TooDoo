@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../data/reminder_repository.dart';
 import '../domain/app_preferences.dart';
+import '../domain/assistant_models.dart';
 import '../domain/id_generator.dart';
 import '../domain/platform_contracts.dart';
 import '../domain/quiet_hours.dart';
@@ -414,6 +415,71 @@ class ReminderCoordinator extends ChangeNotifier {
     );
     resolvedNag?.validate();
     return (alertMode: resolvedMode, sticky: resolvedSticky, nag: resolvedNag);
+  }
+
+  /// Persists and schedules a validated [AssistantReminderDraft] only after
+  /// explicit user Confirmation Card approval.
+  Future<Reminder> confirmAssistantDraft(AssistantReminderDraft draft) {
+    final cleanTitle = draft.title.trim();
+    if (cleanTitle.isEmpty) {
+      return Future.error(ArgumentError('Reminder title cannot be empty'));
+    }
+    switch (draft.kind) {
+      case ReminderKind.countdown:
+        final offset = draft.countdownOffset ?? const Duration(minutes: 15);
+        return createCountdownReminder(
+          CountdownReminderInput(
+            title: cleanTitle,
+            offset: offset,
+            alertMode: draft.alertMode,
+            sticky: draft.sticky,
+            followUpNag: draft.followUpNag,
+          ),
+        );
+      case ReminderKind.recurring:
+        final rule = draft.scheduleRule;
+        if (rule == null) {
+          return Future.error(
+            ArgumentError('Recurring Schedule draft requires a ScheduleRule'),
+          );
+        }
+        final firstTrigger =
+            draft.triggerAt ??
+            ScheduleCalculator.computeNextTrigger(
+              anchorTime: _clock.now(),
+              rule: rule,
+              totalIssuedCount: 0,
+            ) ??
+            _clock.now();
+        return createRecurringSchedule(
+          RecurringScheduleInput(
+            title: cleanTitle,
+            firstTriggerAt: firstTrigger,
+            rule: rule,
+            alertMode: draft.alertMode,
+            sticky: draft.sticky,
+            followUpNag: draft.followUpNag,
+            timezoneAnchor: draft.timezoneAnchor,
+          ),
+        );
+      case ReminderKind.oneShotDatetime:
+        final triggerAt = draft.triggerAt;
+        if (triggerAt == null) {
+          return Future.error(
+            ArgumentError('One-shot Reminder draft requires a scheduled time'),
+          );
+        }
+        return createOneShotReminder(
+          OneShotReminderInput(
+            title: cleanTitle,
+            triggerAt: triggerAt,
+            alertMode: draft.alertMode,
+            sticky: draft.sticky,
+            followUpNag: draft.followUpNag,
+            timezoneAnchor: draft.timezoneAnchor,
+          ),
+        );
+    }
   }
 
   /// Creates and schedules a one-shot exact-datetime [Reminder].

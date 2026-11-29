@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../application/reminder_coordinator.dart';
+import '../domain/assistant_models.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
 import 'recurring_rule_fields.dart';
@@ -13,10 +14,16 @@ enum QuickSheetResult { saved, archived, deleted }
 
 /// Bottom sheet for creating or editing Datetime, Countdown, or Recurring items.
 class QuickCreateSheet extends StatefulWidget {
-  const QuickCreateSheet({super.key, required this.coordinator, this.existing});
+  const QuickCreateSheet({
+    super.key,
+    required this.coordinator,
+    this.existing,
+    this.initialDraft,
+  });
 
   final ReminderCoordinator coordinator;
   final Reminder? existing;
+  final AssistantReminderDraft? initialDraft;
 
   @override
   State<QuickCreateSheet> createState() => _QuickCreateSheetState();
@@ -47,10 +54,27 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   void initState() {
     super.initState();
     final existing = widget.existing;
+    final draft = existing == null ? widget.initialDraft : null;
     final now = widget.coordinator.currentTime;
-    _recurringDraft = RecurringFormDraft.fromExisting(existing);
+    final draftRule = draft?.scheduleRule;
+    _recurringDraft = draft != null && draftRule != null
+        ? RecurringFormDraft(
+            intervalText: draftRule.intervalValue.toString(),
+            intervalUnit: draftRule.intervalUnit,
+            anchorMode: draftRule.anchorMode,
+            weekdaysMask: draftRule.weekdaysMask ?? WeekdayMask.all,
+            activeHoursEnabled: draftRule.hasActiveHours,
+            activeStartMinutes: draftRule.activeHoursStartMinutes ?? (8 * 60),
+            activeEndMinutes: draftRule.activeHoursEndMinutes ?? (22 * 60),
+            timezoneAnchor: draft.timezoneAnchor,
+            maxOccurrencesText: draftRule.maxOccurrences?.toString() ?? '',
+            endAt: draftRule.endAt,
+          )
+        : RecurringFormDraft.fromExisting(existing);
 
-    _titleController = TextEditingController(text: existing?.title ?? '');
+    _titleController = TextEditingController(
+      text: existing?.title ?? draft?.title ?? '',
+    );
     _notesController = TextEditingController(text: existing?.notes ?? '');
     _intervalValueController = TextEditingController(
       text: _recurringDraft.intervalText,
@@ -58,21 +82,21 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     _maxOccurrencesController = TextEditingController(
       text: _recurringDraft.maxOccurrencesText,
     );
-    _nagEnabled = existing?.followUpNag != null;
+    final nag = existing?.followUpNag ?? draft?.followUpNag;
+    _nagEnabled = nag != null;
     _nagMinutesController = TextEditingController(
-      text: (existing?.followUpNag?.intervalMinutes ?? 15).toString(),
+      text: (nag?.intervalMinutes ?? 15).toString(),
     );
     final prefs = widget.coordinator.preferences;
     _nagMaxController = TextEditingController(
-      text:
-          (existing?.followUpNag?.maxCount ?? prefs.defaultFollowUpNagMaxCount)
-              .toString(),
+      text: (nag?.maxCount ?? prefs.defaultFollowUpNagMaxCount).toString(),
     );
 
-    _kind = existing?.kind ?? ReminderKind.oneShotDatetime;
+    _kind = existing?.kind ?? draft?.kind ?? ReminderKind.oneShotDatetime;
     final defaultTime = now.add(const Duration(hours: 1));
     _selectedDateTime =
         existing?.nextTriggerAt ??
+        draft?.triggerAt ??
         DateTime(
           defaultTime.year,
           defaultTime.month,
@@ -83,9 +107,9 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
 
     final remainingMinutes = existing?.kind == ReminderKind.countdown
         ? existing!.scheduledAt.difference(now).inMinutes.clamp(1, 10080)
-        : 15;
+        : (draft?.countdownOffset?.inMinutes.clamp(1, 10080) ?? 15);
     _countdownUsesHours =
-        existing?.kind == ReminderKind.countdown &&
+        _kind == ReminderKind.countdown &&
         remainingMinutes >= 60 &&
         remainingMinutes % 60 == 0;
     final initialCountdownValue = _countdownUsesHours
@@ -95,8 +119,11 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       text: initialCountdownValue.toString(),
     );
 
-    _alertMode = existing?.alertMode ?? prefs.defaultAlertMode;
-    _sticky = existing?.sticky ?? prefs.defaultStickyFor(_alertMode);
+    _alertMode =
+        existing?.alertMode ?? draft?.alertMode ?? prefs.defaultAlertMode;
+    _sticky =
+        existing?.sticky ?? draft?.sticky ?? prefs.defaultStickyFor(_alertMode);
+    _stickyEditedManually = draft != null;
   }
 
   void _selectAlertMode(AlertMode mode) {

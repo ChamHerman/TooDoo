@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../application/reminder_coordinator.dart';
+import '../domain/assistant_models.dart';
 import '../domain/reminder.dart';
 import 'alarm_queue_card.dart';
+import 'assistant_sheet.dart';
 import 'health_check_banner.dart';
 import 'history_trash_screen.dart';
 import 'quick_create_sheet.dart';
@@ -115,13 +117,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _openQuickCreate(
     BuildContext context, {
     Reminder? existing,
+    AssistantReminderDraft? initialDraft,
   }) async {
     final result = await showModalBottomSheet<QuickSheetResult>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) =>
-          QuickCreateSheet(coordinator: widget.coordinator, existing: existing),
+      builder: (_) => QuickCreateSheet(
+        coordinator: widget.coordinator,
+        existing: existing,
+        initialDraft: initialDraft,
+      ),
     );
     if (!context.mounted || existing == null || result == null) {
       return;
@@ -186,11 +192,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _showPendingFeatureNotice(BuildContext context, String featureName) {
-    showRetroSnackBar(
-      context,
-      '$featureName will be enabled in a follow-up ticket.',
+  Future<void> _openAssistant(BuildContext context) async {
+    final draftToEdit = await showModalBottomSheet<AssistantReminderDraft>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => AssistantSheet(coordinator: widget.coordinator),
     );
+    if (!context.mounted || draftToEdit == null) {
+      return;
+    }
+    await _openQuickCreate(context, initialDraft: draftToEdit);
   }
 
   List<Widget> _buildReminderSection({
@@ -415,7 +427,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         onHistoryTap: () => _openHistory(context),
         onSettingsTap: () => _openSettings(context),
         onAddTap: () => _openQuickCreate(context),
-        onAssistantTap: () => _showPendingFeatureNotice(context, 'Assistant'),
+        onAssistantTap: () => _openAssistant(context),
       ),
     );
   }
