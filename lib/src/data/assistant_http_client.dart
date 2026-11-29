@@ -28,9 +28,20 @@ abstract interface class AssistantHttpClient {
   });
 }
 
-/// Production `dart:io` HTTP client enforcing [EndpointUrlPolicy] before dialing sockets.
+/// Production `dart:io` HTTP client enforcing [EndpointUrlPolicy], single-deadline
+/// timeouts, non-redirecting sockets, and bounded UTF-8 response reads.
 class DartIoAssistantHttpClient implements AssistantHttpClient {
-  const DartIoAssistantHttpClient();
+  const DartIoAssistantHttpClient({this.maxResponseBytes = 1024 * 1024});
+
+  final int maxResponseBytes;
+
+  static const Set<String> _protectedTransportHeaders = {
+    'host',
+    'content-length',
+    'transfer-encoding',
+    'connection',
+    'content-type',
+  };
 
   @override
   Future<AssistantHttpResponse> postJson({
@@ -44,33 +55,73 @@ class DartIoAssistantHttpClient implements AssistantHttpClient {
       throw ArgumentError(assessment.reason ?? 'Disallowed endpoint URL');
     }
 
+    for (final entry in headers.entries) {
+      if (ByokCredentials.containsControlChars(entry.key) ||
+          ByokCredentials.containsControlChars(entry.value)) {
+        throw ArgumentError('HTTP header contains invalid control characters.');
+      }
+      if (_protectedTransportHeaders.contains(entry.key.toLowerCase())) {
+        throw ArgumentError(
+          'HTTP header "${entry.key.toLowerCase()}" cannot be overridden.',
+        );
+      }
+    }
+
     final client = HttpClient()..connectionTimeout = timeout;
     try {
-      final request = await client.postUrl(uri).timeout(timeout);
-      request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-      headers.forEach((key, value) {
-        request.headers.set(key, value);
-      });
-      request.add(utf8.encode(jsonEncode(body)));
-      final response = await request.close().timeout(timeout);
-      final responseBody = await utf8.decoder
-          .bind(response)
-          .join()
-          .timeout(timeout);
-      final responseHeaders = <String, String>{};
-      response.headers.forEach((name, values) {
-        if (values.isNotEmpty) {
-          responseHeaders[name.toLowerCase()] = values.join(', ');
-        }
-      });
-      return AssistantHttpResponse(
-        statusCode: response.statusCode,
-        headers: responseHeaders,
-        body: responseBody,
+      return await _executeRequest(client, uri, headers, body).timeout(
+        timeout,
+        onTimeout: () =>
+            throw TimeoutException('HTTP request timed out.', timeout),
       );
     } finally {
       client.close(force: true);
     }
+  }
+
+  Future<AssistantHttpResponse> _executeRequest(
+    HttpClient client,
+    Uri uri,
+    Map<String, String> headers,
+    Map<String, Object?> body,
+  ) async {
+    final request = await client.postUrl(uri);
+    // Block redirects so remote endpoints cannot downgrade HTTPS -> cleartext HTTP
+    // or forward credentials to third-party or link-local hosts.
+    request.followRedirects = false;
+    request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+    headers.forEach((key, value) {
+      request.headers.set(key, value);
+    });
+    request.add(utf8.encode(jsonEncode(body)));
+    final response = await request.close();
+
+    final collected = <int>[];
+    await for (final chunk in response) {
+      final remaining = maxResponseBytes - collected.length;
+      if (remaining <= 0) {
+        break;
+      }
+      if (chunk.length <= remaining) {
+        collected.addAll(chunk);
+      } else {
+        collected.addAll(chunk.take(remaining));
+        break;
+      }
+    }
+
+    final responseBody = utf8.decode(collected, allowMalformed: true);
+    final responseHeaders = <String, String>{};
+    response.headers.forEach((name, values) {
+      if (values.isNotEmpty) {
+        responseHeaders[name.toLowerCase()] = values.join(', ');
+      }
+    });
+    return AssistantHttpResponse(
+      statusCode: response.statusCode,
+      headers: responseHeaders,
+      body: responseBody,
+    );
   }
 }
 
@@ -90,44 +141,52 @@ abstract final class ByokConnectionProbe {
     required PlatformBridge platformBridge,
     required AssistantHttpClient httpClient,
   }) async {
-    final baseUrl = config.baseUrl.trim();
-    final model = config.model.trim();
-    final dartPolicy = EndpointUrlPolicy.evaluate(baseUrl);
-    if (!dartPolicy.allowed) {
-      return ByokProbeResult(
-        ok: false,
-        message: dartPolicy.reason ?? 'Invalid endpoint URL.',
-      );
-    }
-    if (!await platformBridge.isEndpointUrlAllowed(baseUrl)) {
-      return const ByokProbeResult(
-        ok: false,
-        message: 'Native Android URL policy blocked this endpoint.',
-      );
-    }
-    if (model.isEmpty) {
-      return const ByokProbeResult(
-        ok: false,
-        message: 'Enter a model identifier before testing the connection.',
-      );
-    }
-    if (!dartPolicy.isCleartextLan && !credentials.hasApiKey) {
-      return const ByokProbeResult(
-        ok: false,
-        message: 'Enter a BYOK API key for remote HTTPS providers.',
-      );
-    }
-
-    final uri = EndpointUrlPolicy.buildChatCompletionsUri(baseUrl);
-    final headers = <String, String>{
-      'Accept': 'application/json',
-      ...credentials.customHeaders,
-    };
-    if (credentials.hasApiKey) {
-      headers['Authorization'] = 'Bearer ${credentials.apiKey.trim()}';
-    }
-
     try {
+      final baseUrl = config.baseUrl.trim();
+      final model = config.model.trim();
+      final dartPolicy = EndpointUrlPolicy.evaluate(baseUrl);
+      if (!dartPolicy.allowed) {
+        return ByokProbeResult(
+          ok: false,
+          message: dartPolicy.reason ?? 'Invalid endpoint URL.',
+        );
+      }
+      if (!await platformBridge.isEndpointUrlAllowed(baseUrl)) {
+        return const ByokProbeResult(
+          ok: false,
+          message: 'Native Android URL policy blocked this endpoint.',
+        );
+      }
+      if (model.isEmpty) {
+        return const ByokProbeResult(
+          ok: false,
+          message: 'Enter a model identifier before testing the connection.',
+        );
+      }
+      if (!dartPolicy.isCleartextLan && !credentials.hasApiKey) {
+        return const ByokProbeResult(
+          ok: false,
+          message: 'Enter a BYOK API key for remote HTTPS providers.',
+        );
+      }
+      credentials.validate();
+
+      final uri = EndpointUrlPolicy.buildChatCompletionsUri(baseUrl);
+      final headers = <String, String>{};
+      var hasAcceptHeader = false;
+      for (final entry in credentials.customHeaders.entries) {
+        if (entry.key.toLowerCase() == 'accept') {
+          hasAcceptHeader = true;
+        }
+        headers[entry.key] = entry.value;
+      }
+      if (!hasAcceptHeader) {
+        headers['Accept'] = 'application/json';
+      }
+      if (credentials.hasApiKey) {
+        headers['Authorization'] = 'Bearer ${credentials.apiKey.trim()}';
+      }
+
       final response = await httpClient.postJson(
         uri: uri,
         headers: headers,
@@ -145,6 +204,13 @@ abstract final class ByokConnectionProbe {
         return ByokProbeResult(
           ok: true,
           message: 'Connection OK (HTTP ${response.statusCode})$lanSuffix.',
+        );
+      }
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        return ByokProbeResult(
+          ok: false,
+          message:
+              'Endpoint returned HTTP ${response.statusCode} redirect, which is blocked for credential safety.',
         );
       }
       if (response.statusCode == 401 || response.statusCode == 403) {

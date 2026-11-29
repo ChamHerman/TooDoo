@@ -102,10 +102,19 @@ class BackupService {
       final occurrences = _decodeOccurrences(occurrencesRaw, reminderIds);
       final quietHours = _decodeQuietHours(quietHoursRaw);
       final preferences = _decodePreferences(preferencesRaw);
-      final byokRaw = decoded['byokConfig'];
-      final byokConfig = byokRaw is Map<String, dynamic>
-          ? ByokConfig.fromJsonMap(byokRaw.cast<String, Object?>())
-          : null;
+      ByokConfig? byokConfig;
+      if (decoded.containsKey('byokConfig') && decoded['byokConfig'] != null) {
+        final byokRaw = _requireObject(decoded, 'byokConfig');
+        byokConfig = ByokConfig.fromJsonMap(byokRaw);
+        if (byokConfig.baseUrl.isNotEmpty) {
+          final assessment = EndpointUrlPolicy.evaluate(byokConfig.baseUrl);
+          if (!assessment.allowed) {
+            throw BackupValidationException(
+              assessment.reason ?? 'Disallowed BYOK endpoint URL in backup',
+            );
+          }
+        }
+      }
 
       return BackupSnapshot(
         schemaVersion: schemaVersion,

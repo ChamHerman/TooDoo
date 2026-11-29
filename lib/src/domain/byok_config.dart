@@ -74,6 +74,8 @@ class EndpointUrlAssessment {
 /// HTTP strictly for loopback and RFC1918 private LAN addresses (flagged as
 /// [EndpointUrlAssessment.isCleartextLan]).
 abstract final class EndpointUrlPolicy {
+  static final RegExp _digitsOnly = RegExp(r'^\d+$');
+
   static EndpointUrlAssessment evaluate(String rawUrl) {
     final trimmed = rawUrl.trim();
     if (trimmed.isEmpty) {
@@ -130,13 +132,14 @@ abstract final class EndpointUrlPolicy {
     );
   }
 
-  /// Resolves an OpenAI-compatible `/chat/completions` endpoint URI.
+  /// Resolves an OpenAI-compatible `/chat/completions` URI while preserving query params.
   static Uri buildChatCompletionsUri(String baseUrl) {
-    final trimmed = baseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
-    if (trimmed.endsWith('/chat/completions')) {
-      return Uri.parse(trimmed);
-    }
-    return Uri.parse('$trimmed/chat/completions');
+    final uri = Uri.parse(baseUrl.trim());
+    final cleanPath = uri.path.replaceFirst(RegExp(r'/+$'), '');
+    final nextPath = cleanPath.endsWith('/chat/completions')
+        ? cleanPath
+        : '$cleanPath/chat/completions';
+    return uri.replace(path: nextPath);
   }
 
   static bool isLoopbackOrRfc1918Host(String rawHost) {
@@ -172,7 +175,9 @@ abstract final class EndpointUrlPolicy {
     }
     final octets = <int>[];
     for (final part in parts) {
-      if (part.isEmpty) {
+      // Match TooDooNetworkSecurity.kt: reject leading zeroes / octal notation.
+      if (!_digitsOnly.hasMatch(part) ||
+          (part.length > 1 && part.startsWith('0'))) {
         return false;
       }
       final parsed = int.tryParse(part);
@@ -254,7 +259,7 @@ abstract final class EndpointUrlPolicy {
 /// Non-secret BYOK AI provider metadata stored in local SQLite & JSON backups.
 class ByokConfig {
   const ByokConfig({
-    this.preset = ByokPreset.openAi,
+    this.preset = ByokPreset.custom,
     this.baseUrl = '',
     this.model = '',
   });
@@ -268,7 +273,7 @@ class ByokConfig {
   bool get hasAnyValue =>
       baseUrl.trim().isNotEmpty ||
       model.trim().isNotEmpty ||
-      preset != ByokPreset.openAi;
+      preset != ByokPreset.custom;
 
   ByokConfig copyWith({ByokPreset? preset, String? baseUrl, String? model}) {
     return ByokConfig(
@@ -303,7 +308,7 @@ class ByokConfig {
     final modelRaw = map['model'] as String? ?? '';
     return ByokConfig(
       preset: presetRaw == null
-          ? ByokPreset.openAi
+          ? ByokPreset.custom
           : ByokPreset.fromStorageKey(presetRaw),
       baseUrl: baseUrlRaw.trim(),
       model: modelRaw.trim(),
@@ -328,32 +333,84 @@ class ByokCredentials {
   static const String secureApiKeyKey = 'byok_api_key';
   static const String secureCustomHeadersKey = 'byok_custom_headers';
 
+  static final RegExp _headerNamePattern = RegExp(
+    r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$",
+  );
+  static final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
+  static const Set<String> reservedHeaderNames = {
+    'host',
+    'content-length',
+    'transfer-encoding',
+    'connection',
+    'content-type',
+    'authorization',
+  };
+
   final String apiKey;
   final Map<String, String> customHeaders;
 
   bool get hasApiKey => apiKey.trim().isNotEmpty;
 
-  /// Parses `Header-Name: Value` lines into a normalized header map.
+  /// Returns `true` when [raw] contains control characters such as CR/LF/NUL.
+  static bool containsControlChars(String raw) =>
+      _controlCharsPattern.hasMatch(raw);
+
+  /// Validates [name] and [value] for safe HTTP transmission without CRLF injection.
+  static void validateHeaderEntry(String name, String value) {
+    if (name.isEmpty ||
+        !_headerNamePattern.hasMatch(name) ||
+        containsControlChars(name)) {
+      throw ArgumentError(
+        'Custom header name contains unsupported characters.',
+      );
+    }
+    if (reservedHeaderNames.contains(name.toLowerCase())) {
+      throw ArgumentError(
+        'Header "${name.toLowerCase()}" is reserved and cannot be overridden.',
+      );
+    }
+    if (value.isEmpty || containsControlChars(value)) {
+      throw ArgumentError(
+        'Custom header value cannot contain control characters.',
+      );
+    }
+  }
+
+  /// Validates the entire credential set before network submission or persistence.
+  void validate() {
+    final trimmedKey = apiKey.trim();
+    if (containsControlChars(trimmedKey)) {
+      throw ArgumentError('API key cannot contain control characters.');
+    }
+    for (final entry in customHeaders.entries) {
+      validateHeaderEntry(entry.key.trim(), entry.value.trim());
+    }
+  }
+
+  /// Parses `Header-Name: Value` lines into a validated header map without echoing raw input.
   static Map<String, String> parseCustomHeadersText(String raw) {
     final parsed = <String, String>{};
-    for (final line in raw.split('\n')) {
-      final trimmed = line.trim();
+    final lines = raw.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      final rawLine = lines[i];
+      if (rawLine.contains('\r')) {
+        throw ArgumentError(
+          'Line ${i + 1} in custom headers contains unsupported control characters.',
+        );
+      }
+      final trimmed = rawLine.trim();
       if (trimmed.isEmpty) {
         continue;
       }
       final idx = trimmed.indexOf(':');
       if (idx <= 0) {
         throw ArgumentError(
-          'Custom header "$trimmed" must follow "Header-Name: value".',
+          'Line ${i + 1} in custom headers must use "Header-Name: value".',
         );
       }
       final key = trimmed.substring(0, idx).trim();
       final value = trimmed.substring(idx + 1).trim();
-      if (key.isEmpty || value.isEmpty || key.contains(RegExp(r'[\r\n]'))) {
-        throw ArgumentError(
-          'Custom header "$trimmed" has an invalid name or value.',
-        );
-      }
+      validateHeaderEntry(key, value);
       parsed[key] = value;
     }
     return Map.unmodifiable(parsed);
@@ -393,7 +450,7 @@ String sanitizeSecretText(String raw, {required ByokCredentials credentials}) {
       <String>[
           credentials.apiKey.trim(),
           ...credentials.customHeaders.values.map((v) => v.trim()),
-        ].where((s) => s.length >= 4).toList()
+        ].where((s) => s.length >= 3).toList()
         ..sort((a, b) => b.length.compareTo(a.length));
   for (final secret in secrets) {
     result = result.replaceAll(secret, '[REDACTED]');

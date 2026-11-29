@@ -355,6 +355,7 @@ class ReminderCoordinator extends ChangeNotifier {
         }
       }
 
+      credentials.validate();
       await _repository.saveByokConfig(normalized);
 
       final trimmedKey = credentials.apiKey.trim();

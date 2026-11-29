@@ -29,6 +29,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _byokModelController;
   late final TextEditingController _byokHeadersController;
   late ByokPreset _byokPreset;
+  late ByokConfig _lastSyncedByokConfig;
   bool _obscureByokKey = true;
   bool _byokTesting = false;
   bool _byokSaving = false;
@@ -45,6 +46,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     final byok = widget.coordinator.byokConfig;
     final creds = widget.coordinator.byokCredentials;
+    _lastSyncedByokConfig = byok;
     _byokPreset = byok.preset;
     _byokBaseUrlController = TextEditingController(text: byok.baseUrl);
     _byokApiKeyController = TextEditingController(text: creds.apiKey);
@@ -52,16 +54,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _byokHeadersController = TextEditingController(
       text: creds.formatCustomHeadersText(),
     );
+    widget.coordinator.addListener(_syncExternalByokChanges);
   }
 
   @override
   void dispose() {
+    widget.coordinator.removeListener(_syncExternalByokChanges);
     _nagMaxController.dispose();
     _byokBaseUrlController.dispose();
     _byokApiKeyController.dispose();
     _byokModelController.dispose();
     _byokHeadersController.dispose();
     super.dispose();
+  }
+
+  void _syncExternalByokChanges() {
+    final latest = widget.coordinator.byokConfig;
+    if (!mounted || latest == _lastSyncedByokConfig) {
+      return;
+    }
+    _lastSyncedByokConfig = latest;
+    setState(() {
+      _byokPreset = latest.preset;
+      _byokBaseUrlController.text = latest.baseUrl;
+      _byokModelController.text = latest.model;
+      _byokProbeResult = null;
+    });
   }
 
   Future<void> _patchPrefs(
@@ -119,12 +137,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           .defaultFollowUpNagMaxCount
           .toString();
       final byok = widget.coordinator.byokConfig;
+      _lastSyncedByokConfig = byok;
       setState(() {
         _nagMaxError = null;
         _exportedJson = null;
         _byokPreset = byok.preset;
         _byokBaseUrlController.text = byok.baseUrl;
         _byokModelController.text = byok.model;
+        _byokProbeResult = null;
       });
       showRetroSnackBar(context, 'Backup restored cleanly');
     }
@@ -136,6 +156,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (preset != ByokPreset.custom) {
         _byokBaseUrlController.text = preset.defaultBaseUrl;
         _byokModelController.text = preset.defaultModel;
+      }
+      _byokProbeResult = null;
+    });
+  }
+
+  void _handleByokEndpointEdited() {
+    setState(() {
+      if (_byokPreset != ByokPreset.custom) {
+        final urlMatches =
+            _byokBaseUrlController.text.trim() == _byokPreset.defaultBaseUrl;
+        final modelMatches =
+            _byokModelController.text.trim() == _byokPreset.defaultModel;
+        if (!urlMatches || !modelMatches) {
+          _byokPreset = ByokPreset.custom;
+        }
       }
       _byokProbeResult = null;
     });
@@ -157,6 +192,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  ByokCredentials _rawSecretsForSanitization() {
+    final lines = _byokHeadersController.text.split('\n');
+    final rawHeaderValues = <String, String>{};
+    for (var i = 0; i < lines.length; i++) {
+      final idx = lines[i].indexOf(':');
+      if (idx > 0) {
+        rawHeaderValues['h$i'] = lines[i].substring(idx + 1).trim();
+      }
+    }
+    return ByokCredentials(
+      apiKey: _byokApiKeyController.text.trim(),
+      customHeaders: rawHeaderValues,
+    );
+  }
+
   Future<void> _saveByokSettings() async {
     if (_byokSaving) return;
     setState(() {
@@ -170,6 +220,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         credentials: creds,
       );
       if (!mounted) return;
+      _lastSyncedByokConfig = widget.coordinator.byokConfig;
       setState(() {
         _byokSaving = false;
         _byokProbeResult = const ByokProbeResult(
@@ -188,11 +239,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
     } on Object catch (err) {
       if (!mounted) return;
+      final cleaned = sanitizeSecretText(
+        err.toString(),
+        credentials: _rawSecretsForSanitization(),
+      );
       setState(() {
         _byokSaving = false;
         _byokProbeResult = ByokProbeResult(
           ok: false,
-          message: 'Could not save BYOK settings: $err',
+          message: 'Could not save BYOK settings: $cleaned',
         );
       });
     }
@@ -225,18 +280,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
       if (!mounted) return;
       setState(() {
-        _byokTesting = false;
         _byokProbeResult = result;
       });
     } on ArgumentError catch (err) {
       if (!mounted) return;
       setState(() {
-        _byokTesting = false;
         _byokProbeResult = ByokProbeResult(
           ok: false,
-          message: err.message?.toString() ?? 'Invalid header format.',
+          message: err.message?.toString() ?? 'Invalid BYOK setting.',
         );
       });
+    } on Object catch (err) {
+      if (!mounted) return;
+      final cleaned = sanitizeSecretText(
+        err.toString(),
+        credentials: _rawSecretsForSanitization(),
+      );
+      setState(() {
+        _byokProbeResult = ByokProbeResult(
+          ok: false,
+          message: 'Connection test failed: $cleaned',
+        );
+      });
+    } finally {
+      if (mounted && _byokTesting) {
+        setState(() {
+          _byokTesting = false;
+        });
+      }
     }
   }
 
@@ -337,7 +408,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   testing: _byokTesting,
                   probeResult: _byokProbeResult,
                   onSelectPreset: _selectByokPreset,
-                  onUrlChanged: () => setState(() {}),
+                  onEndpointChanged: _handleByokEndpointEdited,
                   onToggleObscureKey: () =>
                       setState(() => _obscureByokKey = !_obscureByokKey),
                   onSave: _saveByokSettings,
@@ -601,7 +672,7 @@ class _ByokSection extends StatelessWidget {
     required this.testing,
     required this.probeResult,
     required this.onSelectPreset,
-    required this.onUrlChanged,
+    required this.onEndpointChanged,
     required this.onToggleObscureKey,
     required this.onSave,
     required this.onClearSecrets,
@@ -619,7 +690,7 @@ class _ByokSection extends StatelessWidget {
   final bool testing;
   final ByokProbeResult? probeResult;
   final ValueChanged<ByokPreset> onSelectPreset;
-  final VoidCallback onUrlChanged;
+  final VoidCallback onEndpointChanged;
   final VoidCallback onToggleObscureKey;
   final VoidCallback onSave;
   final VoidCallback onClearSecrets;
@@ -665,7 +736,7 @@ class _ByokSection extends StatelessWidget {
               TextField(
                 key: const Key('byok_base_url_field'),
                 controller: baseUrlController,
-                onChanged: (_) => onUrlChanged(),
+                onChanged: (_) => onEndpointChanged(),
                 decoration: const InputDecoration(
                   labelText: 'Base URL',
                   hintText: 'https://api.openai.com/v1',
@@ -713,6 +784,7 @@ class _ByokSection extends StatelessWidget {
               TextField(
                 key: const Key('byok_model_field'),
                 controller: modelController,
+                onChanged: (_) => onEndpointChanged(),
                 decoration: const InputDecoration(
                   labelText: 'Model',
                   hintText: 'gpt-4o-mini',

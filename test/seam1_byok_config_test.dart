@@ -1,13 +1,19 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:toodoo/src/app.dart';
+import 'package:toodoo/src/application/backup_service.dart';
 import 'package:toodoo/src/application/reminder_coordinator.dart';
 import 'package:toodoo/src/data/app_database.dart';
 import 'package:toodoo/src/data/assistant_http_client.dart';
 import 'package:toodoo/src/data/reminder_repository.dart';
+import 'package:toodoo/src/domain/app_preferences.dart';
 import 'package:toodoo/src/domain/byok_config.dart';
 import 'package:toodoo/src/domain/platform_contracts.dart';
+import 'package:toodoo/src/domain/quiet_hours.dart';
 
 import 'seam1_one_shot_reminder_test.dart';
 
@@ -55,7 +61,7 @@ class _FakeAssistantHttpClient implements AssistantHttpClient {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('EndpointUrlPolicy enforces HTTPS remotely and allows loopback/RFC1918 LAN HTTP with warning flag', () {
+  test('EndpointUrlPolicy enforces HTTPS remotely, rejects octal leading-zero IPs, preserves query params, and validates headers', () {
     expect(
       EndpointUrlPolicy.evaluate('https://api.openai.com/v1').allowed,
       isTrue,
@@ -72,6 +78,8 @@ void main() {
       'http://172.15.255.1:11434',
       'http://172.32.0.1:11434',
       'http://169.254.169.254/latest',
+      'http://010.0.0.1:11434/v1',
+      'http://0127.0.0.1:11434/v1',
       'http://user:pass@localhost:11434/v1',
       'ftp://localhost:11434/v1',
       '',
@@ -97,10 +105,118 @@ void main() {
         reason: 'Should flag LAN cleartext for $lan',
       );
     }
+
+    expect(
+      EndpointUrlPolicy.buildChatCompletionsUri(
+        'https://example.openai.azure.com/openai/deployments/gpt4/?api-version=2024-02-01',
+      ).toString(),
+      'https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-02-01',
+    );
+
+    // Header parser blocks CRLF injection, reserved headers, and malformed input without reflecting secret text.
+    expect(
+      () => ByokCredentials.parseCustomHeadersText('sk-leaked-raw-secret-line'),
+      throwsA(
+        isA<ArgumentError>().having(
+          (e) => e.message.toString().contains('sk-leaked-raw-secret-line'),
+          'does not reflect raw line',
+          isFalse,
+        ),
+      ),
+    );
+    expect(
+      () =>
+          ByokCredentials.parseCustomHeadersText('X-Test: ok\rX-Injected: bad'),
+      throwsArgumentError,
+    );
+    expect(
+      () => ByokCredentials.parseCustomHeadersText('Host: evil.example'),
+      throwsArgumentError,
+    );
+    expect(
+      () => ByokCredentials.parseCustomHeadersText('Content-Type: text/plain'),
+      throwsArgumentError,
+    );
+  });
+
+  test('DartIoAssistantHttpClient blocks redirects, bounds response reads, decodes invalid UTF-8 lossily, and BackupService validates byokConfig URLs', () async {
+    var redirectTargetHit = false;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    server.listen((req) async {
+      if (req.uri.path == '/redirect/chat/completions') {
+        req.response.statusCode = HttpStatus.found;
+        req.response.headers.set(
+          'location',
+          'http://127.0.0.1:${server.port}/hijack',
+        );
+        await req.response.close();
+        return;
+      }
+      if (req.uri.path == '/hijack') {
+        redirectTargetHit = true;
+        req.response.statusCode = HttpStatus.ok;
+        await req.response.close();
+        return;
+      }
+      req.response.statusCode = HttpStatus.badRequest;
+      req.response.add([0xFF, 0xFE, ...utf8.encode('err-sk-loop-secret')]);
+      await req.response.close();
+    });
+
+    const httpClient = DartIoAssistantHttpClient(maxResponseBytes: 64);
+    final probeRedirect = await ByokConnectionProbe.run(
+      config: ByokConfig(
+        baseUrl: 'http://127.0.0.1:${server.port}/redirect',
+        model: 'llama3.2',
+      ),
+      credentials: const ByokCredentials(apiKey: 'sk-redirect-secret'),
+      platformBridge: const NoopPlatformBridge(),
+      httpClient: httpClient,
+    );
+    expect(probeRedirect.ok, isFalse);
+    expect(redirectTargetHit, isFalse);
+
+    final probeMalformedUtf8 = await ByokConnectionProbe.run(
+      config: ByokConfig(
+        baseUrl: 'http://127.0.0.1:${server.port}/err',
+        model: 'llama3.2',
+      ),
+      credentials: const ByokCredentials(apiKey: 'sk-loop-secret'),
+      platformBridge: const NoopPlatformBridge(),
+      httpClient: httpClient,
+    );
+    expect(probeMalformedUtf8.ok, isFalse);
+    expect(probeMalformedUtf8.message.contains('sk-loop-secret'), isFalse);
+
+    // Crafted JSON backup with public cleartext http:// byokConfig MUST be rejected on import.
+    const backupService = BackupService();
+    final validJson = backupService.encodeBackup(
+      reminders: const [],
+      occurrences: const [],
+      quietHours: const QuietHoursConfig(),
+      preferences: const AppPreferences(),
+      exportedAt: DateTime(2026, 11, 30, 10, 0),
+      byokConfig: const ByokConfig(
+        preset: ByokPreset.openAi,
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+      ),
+    );
+    final tamperedMap = (jsonDecode(validJson) as Map<String, dynamic>)
+      ..['byokConfig'] = {
+        'preset': 'custom',
+        'baseUrl': 'http://evil-remote.example/v1',
+        'model': 'gpt-4o-mini',
+      };
+    expect(
+      () => backupService.decodeAndValidate(jsonEncode(tamperedMap)),
+      throwsA(isA<BackupValidationException>()),
+    );
   });
 
   testWidgets(
-    'Settings BYOK handles presets, Keystore secret isolation from SQLite & backup, LAN warning badge, remote HTTP block, and Test Connection',
+    'Settings BYOK handles presets, Keystore secret isolation from SQLite & backup, LAN warning badge, remote HTTP block, Test Connection, and Wipe Secrets',
     (tester) async {
       sqfliteFfiInit();
       final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
@@ -126,29 +242,35 @@ void main() {
       await tester.tap(find.text('Settings'));
       await tester.pumpAndSettle();
 
-      // Scroll to BYOK section and check presets autofill.
-      final openaiChip = find.byKey(const Key('byok_preset_openai'));
-      await tester.ensureVisible(openaiChip);
-      await tester.pumpAndSettle();
-      await tester.tap(openaiChip);
-      await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<TextField>(find.byKey(const Key('byok_base_url_field')))
-            .controller!
-            .text,
-        'https://api.openai.com/v1',
-      );
-      expect(find.byKey(const Key('byok_unencrypted_lan_badge')), findsNothing);
-
-      // Local Ollama autofills loopback URL and shows "Unencrypted LAN" badge.
-      final ollamaChip = find.byKey(const Key('byok_preset_local_ollama'));
-      await tester.ensureVisible(ollamaChip);
-      await tester.tap(ollamaChip);
-      await tester.pumpAndSettle();
+      // Check OpenAI, Gemini, Anthropic, and Local Ollama presets autofill both baseUrl and model.
+      for (final preset in [
+        ByokPreset.openAi,
+        ByokPreset.gemini,
+        ByokPreset.anthropic,
+        ByokPreset.localOllama,
+      ]) {
+        final chip = find.byKey(Key('byok_preset_${preset.storageKey}'));
+        await tester.ensureVisible(chip);
+        await tester.tap(chip);
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const Key('byok_base_url_field')))
+              .controller!
+              .text,
+          preset.defaultBaseUrl,
+        );
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const Key('byok_model_field')))
+              .controller!
+              .text,
+          preset.defaultModel,
+        );
+      }
       expect(find.text('Unencrypted LAN'), findsOneWidget);
 
-      // RFC1918 LAN IP also keeps "Unencrypted LAN" badge active.
+      // RFC1918 LAN IP switches preset to Custom and keeps "Unencrypted LAN" badge active.
       final urlField = find.byKey(const Key('byok_base_url_field'));
       await tester.ensureVisible(urlField);
       await tester.enterText(urlField, 'http://192.168.1.42:11434/v1');
@@ -230,20 +352,44 @@ void main() {
       expect(req.headers['X-Org-Secret'], 'org-secret-7777');
       expect(req.body['max_tokens'], 1);
 
-      // Error responses or exceptions that echo credentials MUST be sanitized before UI display.
+      // HTTP 500 error body echoing credentials MUST be sanitized via sanitizeSecretText.
       fakeHttp.responder = (_) => const AssistantHttpResponse(
-        statusCode: 401,
+        statusCode: 500,
         headers: {},
-        body: 'Invalid key sk-top-secret-9999 and header org-secret-7777',
+        body: 'Upstream trace with sk-top-secret-9999 and org-secret-7777',
       );
       await tester.ensureVisible(testBtn);
       await tester.tap(testBtn);
       await tester.pumpAndSettle();
-      final statusWidget = tester.widget<Text>(
+      var statusWidget = tester.widget<Text>(
         find.byKey(const Key('byok_test_status')),
       );
+      expect(statusWidget.data!.contains('[REDACTED]'), isTrue);
       expect(statusWidget.data!.contains('sk-top-secret-9999'), isFalse);
       expect(statusWidget.data!.contains('org-secret-7777'), isFalse);
+
+      // Thrown exception echoing credentials MUST also be sanitized cleanly.
+      fakeHttp.responder = (_) => throw Exception(
+        'Socket error near sk-top-secret-9999 / org-secret-7777',
+      );
+      await tester.ensureVisible(testBtn);
+      await tester.tap(testBtn);
+      await tester.pumpAndSettle();
+      statusWidget = tester.widget<Text>(
+        find.byKey(const Key('byok_test_status')),
+      );
+      expect(statusWidget.data!.contains('[REDACTED]'), isTrue);
+      expect(statusWidget.data!.contains('sk-top-secret-9999'), isFalse);
+      expect(statusWidget.data!.contains('org-secret-7777'), isFalse);
+
+      // Wiping stored secrets clears UI fields and SecureStorage without removing non-secret endpoint metadata.
+      final wipeBtn = find.byKey(const Key('byok_clear_secrets_button'));
+      await tester.ensureVisible(wipeBtn);
+      await tester.tap(wipeBtn);
+      await tester.pumpAndSettle();
+      expect(coordinator.byokCredentials.apiKey, isEmpty);
+      expect(coordinator.byokCredentials.customHeaders, isEmpty);
+      expect(coordinator.byokConfig.baseUrl, 'https://openrouter.ai/api/v1');
     },
   );
 }
