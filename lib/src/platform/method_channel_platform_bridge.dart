@@ -1,0 +1,143 @@
+import 'package:flutter/services.dart';
+
+import '../domain/platform_contracts.dart';
+
+/// Live [PlatformBridge] backed by TooDoo's native Android MethodChannel.
+class MethodChannelPlatformBridge implements PlatformBridge {
+  MethodChannelPlatformBridge({MethodChannel? channel})
+    : _channel =
+          channel ?? const MethodChannel('com.chamherman.toodoo/platform') {
+    _channel.setMethodCallHandler(_handleIncomingCall);
+  }
+
+  final MethodChannel _channel;
+  Future<void> Function(String reminderId)? _tapHandler;
+
+  Future<dynamic> _handleIncomingCall(MethodCall call) async {
+    if (call.method == 'onNotificationTapped') {
+      final args = call.arguments as Map?;
+      final reminderId = args?['reminderId'] as String?;
+      if (reminderId != null && _tapHandler != null) {
+        await _tapHandler!(reminderId);
+      }
+    }
+    return null;
+  }
+
+  Map<String, Object?> _encodeDuePayload(DueNotificationPayload payload) {
+    return {
+      'reminderId': payload.reminderId,
+      'title': payload.title,
+      'alertMode': payload.alertMode.storageKey,
+      'sticky': payload.sticky,
+      'missedCount': payload.missedCount,
+      'silent': payload.silent,
+      'maskOnLockScreen': payload.maskOnLockScreen,
+      'lockScreenTitle': payload.lockScreenTitle,
+      'chimeId': payload.chimeId,
+      'vibrationOnly': payload.vibrationOnly,
+    };
+  }
+
+  @override
+  Future<void> scheduleTrigger(PlatformTriggerRequest request) async {
+    await _channel.invokeMethod<void>('scheduleTrigger', {
+      'reminderId': request.reminderId,
+      'title': request.title,
+      'triggerAtMillis': request.triggerAt.millisecondsSinceEpoch,
+      'alertMode': request.alertMode.storageKey,
+      'sticky': request.sticky,
+      'maskOnLockScreen': request.maskOnLockScreen,
+      'chimeId': request.chimeId,
+      'vibrationOnly': request.vibrationOnly,
+    });
+  }
+
+  @override
+  Future<void> cancelTrigger(String reminderId) async {
+    await _channel.invokeMethod<void>('cancelTrigger', {
+      'reminderId': reminderId,
+    });
+  }
+
+  @override
+  Future<void> showNormalNotification(DueNotificationPayload payload) async {
+    await _channel.invokeMethod<void>(
+      'showNormalNotification',
+      _encodeDuePayload(payload),
+    );
+  }
+
+  @override
+  Future<void> showStickyNotification(DueNotificationPayload payload) async {
+    await _channel.invokeMethod<void>(
+      'showStickyNotification',
+      _encodeDuePayload(payload),
+    );
+  }
+
+  @override
+  Future<void> sendFollowUpNag(DueNotificationPayload payload) async {
+    await _channel.invokeMethod<void>(
+      'sendFollowUpNag',
+      _encodeDuePayload(payload),
+    );
+  }
+
+  @override
+  Future<void> cancelNotification(String reminderId) async {
+    await _channel.invokeMethod<void>('cancelNotification', {
+      'reminderId': reminderId,
+    });
+  }
+
+  @override
+  Future<void> startAlarmAlert(DueNotificationPayload payload) async {
+    await _channel.invokeMethod<void>(
+      'startAlarmAlert',
+      _encodeDuePayload(payload),
+    );
+  }
+
+  @override
+  Future<void> stopAlarmAlert(String reminderId) async {
+    await _channel.invokeMethod<void>('stopAlarmAlert', {
+      'reminderId': reminderId,
+    });
+  }
+
+  @override
+  Future<HealthCheckStatus> getHealthCheckStatus() async {
+    final result = await _channel.invokeMapMethod<String, dynamic>(
+      'getHealthCheckStatus',
+    );
+    if (result == null) {
+      return const HealthCheckStatus.healthy();
+    }
+    return HealthCheckStatus(
+      notificationsGranted: (result['notificationsGranted'] as bool?) ?? true,
+      exactAlarmsAllowed: (result['exactAlarmsAllowed'] as bool?) ?? true,
+      batteryOptimizationExempt:
+          (result['batteryOptimizationExempt'] as bool?) ?? true,
+    );
+  }
+
+  @override
+  Future<void> openHealthCheckSetting(HealthCheckIssue issue) async {
+    await _channel.invokeMethod<void>('openHealthCheckSetting', {
+      'issue': issue.name,
+    });
+  }
+
+  @override
+  Future<String?> consumeLaunchReminderId() {
+    return _channel.invokeMethod<String>('consumeLaunchReminderId');
+  }
+
+  @override
+  void setNotificationTapHandler(
+    Future<void> Function(String reminderId)? handler,
+  ) {
+    _tapHandler = handler;
+  }
+}

@@ -31,16 +31,64 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.coordinator.addListener(_onCoordinatorChanged);
     _tickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       _refreshDueAndCountdown();
     });
+    _schedulePendingTapConsume();
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.coordinator != widget.coordinator) {
+      oldWidget.coordinator.removeListener(_onCoordinatorChanged);
+      widget.coordinator.addListener(_onCoordinatorChanged);
+      _schedulePendingTapConsume();
+    }
   }
 
   @override
   void dispose() {
+    widget.coordinator.removeListener(_onCoordinatorChanged);
     _tickTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onCoordinatorChanged() {
+    if (widget.coordinator.pendingTapReminderId != null) {
+      _schedulePendingTapConsume();
+    }
+  }
+
+  void _schedulePendingTapConsume() {
+    if (widget.coordinator.pendingTapReminderId == null) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _consumePendingTap();
+    });
+  }
+
+  Future<void> _consumePendingTap() async {
+    if (!mounted) {
+      return;
+    }
+    final reminderId = widget.coordinator.consumePendingTapReminderId();
+    if (reminderId == null) {
+      return;
+    }
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    final queue = widget.coordinator.ringingAlarmQueue;
+    if (queue.length >= 2 && queue.any((r) => r.id == reminderId)) {
+      return;
+    }
+    final target = await widget.coordinator.findReminderById(reminderId);
+    if (!mounted || target == null) {
+      return;
+    }
+    await _openQuickCreate(context, existing: target);
   }
 
   @override

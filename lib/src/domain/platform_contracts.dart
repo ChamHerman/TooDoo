@@ -80,6 +80,8 @@ class PlatformTriggerRequest {
     required this.triggerAt,
     required this.alertMode,
     required this.sticky,
+    this.title = '',
+    this.maskOnLockScreen = false,
     this.chimeId = 'classic_beep',
     this.vibrationOnly = false,
   });
@@ -88,6 +90,8 @@ class PlatformTriggerRequest {
   final DateTime triggerAt;
   final AlertMode alertMode;
   final bool sticky;
+  final String title;
+  final bool maskOnLockScreen;
   final String chimeId;
   final bool vibrationOnly;
 }
@@ -132,6 +136,10 @@ abstract interface class PlatformBridge {
   Future<void> stopAlarmAlert(String reminderId);
   Future<HealthCheckStatus> getHealthCheckStatus();
   Future<void> openHealthCheckSetting(HealthCheckIssue issue);
+  Future<String?> consumeLaunchReminderId();
+  void setNotificationTapHandler(
+    Future<void> Function(String reminderId)? handler,
+  );
 }
 
 /// Default no-op platform bridge used before native Android channels attach.
@@ -169,6 +177,14 @@ class NoopPlatformBridge implements PlatformBridge {
 
   @override
   Future<void> openHealthCheckSetting(HealthCheckIssue issue) async {}
+
+  @override
+  Future<String?> consumeLaunchReminderId() async => null;
+
+  @override
+  void setNotificationTapHandler(
+    Future<void> Function(String reminderId)? handler,
+  ) {}
 }
 
 /// Hardware-backed secure storage contract for BYOK credentials.

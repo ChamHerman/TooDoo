@@ -1,0 +1,116 @@
+package com.chamherman.toodoo
+
+import android.content.Intent
+
+/** Shared platform channel, notification, and Intent constants for TooDoo Android. */
+object TooDooContract {
+    const val CHANNEL_NAME = "com.chamherman.toodoo/platform"
+
+    const val CHANNEL_NORMAL = "toodoo_normal"
+    const val CHANNEL_ALARM = "toodoo_alarm"
+
+    const val EXTRA_REMINDER_ID = "com.chamherman.toodoo.extra.REMINDER_ID"
+    const val EXTRA_TITLE = "com.chamherman.toodoo.extra.TITLE"
+    const val EXTRA_ALERT_MODE = "com.chamherman.toodoo.extra.ALERT_MODE"
+    const val EXTRA_STICKY = "com.chamherman.toodoo.extra.STICKY"
+    const val EXTRA_MISSED_COUNT = "com.chamherman.toodoo.extra.MISSED_COUNT"
+    const val EXTRA_SILENT = "com.chamherman.toodoo.extra.SILENT"
+    const val EXTRA_MASK_LOCK_SCREEN = "com.chamherman.toodoo.extra.MASK_LOCK_SCREEN"
+    const val EXTRA_CHIME_ID = "com.chamherman.toodoo.extra.CHIME_ID"
+    const val EXTRA_VIBRATION_ONLY = "com.chamherman.toodoo.extra.VIBRATION_ONLY"
+}
+
+/** Parsed trigger registration request sent from Flutter's ReminderCoordinator. */
+data class TriggerRequest(
+    val reminderId: String,
+    val title: String,
+    val triggerAtMillis: Long,
+    val alertMode: String,
+    val sticky: Boolean,
+    val chimeId: String,
+    val vibrationOnly: Boolean,
+    val maskOnLockScreen: Boolean,
+) {
+    fun toNotificationPayload(): NotificationPayload = NotificationPayload(
+        reminderId = reminderId,
+        title = title,
+        alertMode = alertMode,
+        sticky = sticky,
+        missedCount = 1,
+        silent = false,
+        maskOnLockScreen = maskOnLockScreen,
+        chimeId = chimeId,
+        vibrationOnly = vibrationOnly,
+    )
+
+    companion object {
+        fun fromMap(args: Map<*, *>): TriggerRequest = TriggerRequest(
+            reminderId = args["reminderId"] as? String
+                ?: throw IllegalArgumentException("reminderId required"),
+            title = (args["title"] as? String).orEmpty(),
+            triggerAtMillis = (args["triggerAtMillis"] as? Number)?.toLong()
+                ?: throw IllegalArgumentException("triggerAtMillis required"),
+            alertMode = (args["alertMode"] as? String) ?: "normal",
+            sticky = (args["sticky"] as? Boolean) ?: false,
+            chimeId = (args["chimeId"] as? String) ?: "classic_beep",
+            vibrationOnly = (args["vibrationOnly"] as? Boolean) ?: false,
+            maskOnLockScreen = (args["maskOnLockScreen"] as? Boolean) ?: false,
+        )
+    }
+}
+
+/** Parsed Due alert payload for notification display and lock-screen privacy. */
+data class NotificationPayload(
+    val reminderId: String,
+    val title: String,
+    val alertMode: String,
+    val sticky: Boolean,
+    val missedCount: Int,
+    val silent: Boolean,
+    val maskOnLockScreen: Boolean,
+    val chimeId: String,
+    val vibrationOnly: Boolean,
+) {
+    fun writeExtras(intent: Intent) {
+        intent.putExtra(TooDooContract.EXTRA_REMINDER_ID, reminderId)
+        intent.putExtra(TooDooContract.EXTRA_TITLE, title)
+        intent.putExtra(TooDooContract.EXTRA_ALERT_MODE, alertMode)
+        intent.putExtra(TooDooContract.EXTRA_STICKY, sticky)
+        intent.putExtra(TooDooContract.EXTRA_MISSED_COUNT, missedCount)
+        intent.putExtra(TooDooContract.EXTRA_SILENT, silent)
+        intent.putExtra(TooDooContract.EXTRA_MASK_LOCK_SCREEN, maskOnLockScreen)
+        intent.putExtra(TooDooContract.EXTRA_CHIME_ID, chimeId)
+        intent.putExtra(TooDooContract.EXTRA_VIBRATION_ONLY, vibrationOnly)
+    }
+
+    companion object {
+        fun fromMap(args: Map<*, *>): NotificationPayload = NotificationPayload(
+            reminderId = args["reminderId"] as? String
+                ?: throw IllegalArgumentException("reminderId required"),
+            title = (args["title"] as? String) ?: "Reminder Due",
+            alertMode = (args["alertMode"] as? String) ?: "normal",
+            sticky = (args["sticky"] as? Boolean) ?: false,
+            missedCount = (args["missedCount"] as? Number)?.toInt() ?: 1,
+            silent = (args["silent"] as? Boolean) ?: false,
+            maskOnLockScreen = (args["maskOnLockScreen"] as? Boolean) ?: false,
+            chimeId = (args["chimeId"] as? String) ?: "classic_beep",
+            vibrationOnly = (args["vibrationOnly"] as? Boolean) ?: false,
+        )
+
+        fun fromIntent(intent: Intent): NotificationPayload? {
+            val id = intent.getStringExtra(TooDooContract.EXTRA_REMINDER_ID) ?: return null
+            return NotificationPayload(
+                reminderId = id,
+                title = intent.getStringExtra(TooDooContract.EXTRA_TITLE)?.takeIf { it.isNotBlank() }
+                    ?: "Reminder Due",
+                alertMode = intent.getStringExtra(TooDooContract.EXTRA_ALERT_MODE) ?: "normal",
+                sticky = intent.getBooleanExtra(TooDooContract.EXTRA_STICKY, false),
+                missedCount = intent.getIntExtra(TooDooContract.EXTRA_MISSED_COUNT, 1),
+                silent = intent.getBooleanExtra(TooDooContract.EXTRA_SILENT, false),
+                maskOnLockScreen = intent.getBooleanExtra(TooDooContract.EXTRA_MASK_LOCK_SCREEN, false),
+                chimeId = intent.getStringExtra(TooDooContract.EXTRA_CHIME_ID) ?: "classic_beep",
+                vibrationOnly = intent.getBooleanExtra(TooDooContract.EXTRA_VIBRATION_ONLY, false),
+            )
+        }
+    }
+}

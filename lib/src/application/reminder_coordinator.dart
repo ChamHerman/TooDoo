@@ -51,6 +51,7 @@ class ReminderCoordinator extends ChangeNotifier {
   HealthCheckStatus _healthCheckStatus = const HealthCheckStatus.healthy();
   Future<void> _operationChain = Future<void>.value();
   Set<String>? _presentedIdsRecorder;
+  String? _pendingTapReminderId;
 
   Future<T> _enqueue<T>(Future<T> Function() action) {
     final completer = Completer<T>();
@@ -75,6 +76,41 @@ class ReminderCoordinator extends ChangeNotifier {
 
   /// Latest OS readiness snapshot from [PlatformBridge].
   HealthCheckStatus get healthCheckStatus => _healthCheckStatus;
+
+  /// Non-null when a notification tap deep-link is waiting to open in the UI.
+  String? get pendingTapReminderId => _pendingTapReminderId;
+
+  /// Consumes and clears any pending notification tap target ID.
+  String? consumePendingTapReminderId() {
+    final id = _pendingTapReminderId;
+    _pendingTapReminderId = null;
+    return id;
+  }
+
+  /// Looks up a reminder by [id] from current timeline or SQLite storage.
+  Future<Reminder?> findReminderById(String id) {
+    for (final r in _timelineReminders) {
+      if (r.id == id) {
+        return Future.value(r);
+      }
+    }
+    return _repository.findById(id);
+  }
+
+  Future<void> _handleTapFromBridge(String reminderId) {
+    return _enqueue(() async {
+      await _fireDueRemindersLocked(notify: false);
+      await _reloadTimeline();
+      _pendingTapReminderId = reminderId;
+      notifyListeners();
+    });
+  }
+
+  @override
+  void dispose() {
+    _platformBridge.setNotificationTapHandler(null);
+    super.dispose();
+  }
 
   /// Reminders currently awaiting resolution (`Due`).
   List<Reminder> get dueReminders => _timelineReminders
@@ -107,15 +143,20 @@ class ReminderCoordinator extends ChangeNotifier {
       .toList(growable: false);
 
   /// Loads persisted reminders, Quiet Hours, preferences, and Health Check,
-  /// cleans up expired Trash, and fires due triggers.
+  /// cleans up expired Trash, binds notification tap callbacks, and fires due triggers.
   Future<void> initialize() {
     return _enqueue(() async {
+      _platformBridge.setNotificationTapHandler(_handleTapFromBridge);
       _quietHours = await _repository.loadQuietHours();
       _preferences = await _repository.loadPreferences();
       await _refreshHealthCheckLocked(notify: false);
       await _cleanupExpiredDeletedRemindersLocked();
       await _reloadTimeline();
       await _fireDueRemindersLocked(notify: false);
+      final launchId = await _platformBridge.consumeLaunchReminderId();
+      if (launchId != null && launchId.isNotEmpty) {
+        _pendingTapReminderId = launchId;
+      }
       notifyListeners();
     });
   }
@@ -156,10 +197,8 @@ class ReminderCoordinator extends ChangeNotifier {
           audioChanged || preferences.maskLockScreen != previous.maskLockScreen;
       await _repository.savePreferences(preferences);
       _preferences = preferences;
-      if (audioChanged) {
-        await _rescheduleNextTriggers();
-      }
       if (displayChanged) {
+        await _rescheduleNextTriggers();
         await _refreshStickyDueNotifications();
       }
       notifyListeners();
@@ -1555,9 +1594,11 @@ class ReminderCoordinator extends ChangeNotifier {
     return _platformBridge.scheduleTrigger(
       PlatformTriggerRequest(
         reminderId: reminder.id,
+        title: reminder.title,
         triggerAt: reminder.nextTriggerAt,
         alertMode: reminder.alertMode,
         sticky: reminder.sticky,
+        maskOnLockScreen: _preferences.maskLockScreen,
         chimeId: _preferences.selectedChime.storageKey,
         vibrationOnly: _preferences.vibrationOnly,
       ),

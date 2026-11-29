@@ -108,6 +108,14 @@ class RecordingPlatformBridge implements PlatformBridge {
   Future<void> openHealthCheckSetting(HealthCheckIssue issue) async {
     openedHealthCheckSettings.add(issue);
   }
+
+  @override
+  Future<String?> consumeLaunchReminderId() async => null;
+
+  @override
+  void setNotificationTapHandler(
+    Future<void> Function(String reminderId)? handler,
+  ) {}
 }
 
 void main() {
