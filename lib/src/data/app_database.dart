@@ -3,7 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 /// Opens and migrates the app-private TooDoo SQLite database.
 class AppDatabase {
-  static const int currentVersion = 5;
+  static const int currentVersion = 6;
   static const String defaultFileName = 'toodoo.db';
 
   /// Opens the persistent on-device SQLite database.
@@ -73,6 +73,7 @@ class AppDatabase {
     await _createV2Tables(db);
     await _createV3Tables(db);
     await _createV5Tables(db);
+    await _createV6Tables(db);
   }
 
   static Future<void> _onUpgrade(
@@ -119,6 +120,9 @@ class AppDatabase {
     }
     if (oldVersion < 5) {
       await _createV5Tables(db);
+    }
+    if (oldVersion < 6) {
+      await _createV6Tables(db);
     }
   }
 
@@ -180,6 +184,17 @@ class AppDatabase {
         selected_chime TEXT NOT NULL,
         vibration_only INTEGER NOT NULL,
         mask_lock_screen INTEGER NOT NULL
+      )
+    ''');
+  }
+
+  static Future<void> _createV6Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE byok_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        preset TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        model TEXT NOT NULL
       )
     ''');
   }

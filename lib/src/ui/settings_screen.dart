@@ -3,7 +3,9 @@ import 'package:flutter/services.dart';
 
 import '../application/backup_service.dart';
 import '../application/reminder_coordinator.dart';
+import '../data/assistant_http_client.dart';
 import '../domain/app_preferences.dart';
+import '../domain/byok_config.dart';
 import '../domain/reminder.dart';
 import 'health_check_banner.dart';
 import 'quiet_hours_sheet.dart';
@@ -22,6 +24,15 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _nagMaxController;
+  late final TextEditingController _byokBaseUrlController;
+  late final TextEditingController _byokApiKeyController;
+  late final TextEditingController _byokModelController;
+  late final TextEditingController _byokHeadersController;
+  late ByokPreset _byokPreset;
+  bool _obscureByokKey = true;
+  bool _byokTesting = false;
+  bool _byokSaving = false;
+  ByokProbeResult? _byokProbeResult;
   String? _nagMaxError;
   String? _exportedJson;
 
@@ -32,11 +43,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
       text: widget.coordinator.preferences.defaultFollowUpNagMaxCount
           .toString(),
     );
+    final byok = widget.coordinator.byokConfig;
+    final creds = widget.coordinator.byokCredentials;
+    _byokPreset = byok.preset;
+    _byokBaseUrlController = TextEditingController(text: byok.baseUrl);
+    _byokApiKeyController = TextEditingController(text: creds.apiKey);
+    _byokModelController = TextEditingController(text: byok.model);
+    _byokHeadersController = TextEditingController(
+      text: creds.formatCustomHeadersText(),
+    );
   }
 
   @override
   void dispose() {
     _nagMaxController.dispose();
+    _byokBaseUrlController.dispose();
+    _byokApiKeyController.dispose();
+    _byokModelController.dispose();
+    _byokHeadersController.dispose();
     super.dispose();
   }
 
@@ -94,11 +118,125 @@ class _SettingsScreenState extends State<SettingsScreen> {
           .preferences
           .defaultFollowUpNagMaxCount
           .toString();
+      final byok = widget.coordinator.byokConfig;
       setState(() {
         _nagMaxError = null;
         _exportedJson = null;
+        _byokPreset = byok.preset;
+        _byokBaseUrlController.text = byok.baseUrl;
+        _byokModelController.text = byok.model;
       });
       showRetroSnackBar(context, 'Backup restored cleanly');
+    }
+  }
+
+  void _selectByokPreset(ByokPreset preset) {
+    setState(() {
+      _byokPreset = preset;
+      if (preset != ByokPreset.custom) {
+        _byokBaseUrlController.text = preset.defaultBaseUrl;
+        _byokModelController.text = preset.defaultModel;
+      }
+      _byokProbeResult = null;
+    });
+  }
+
+  ByokConfig _buildDraftByokConfig() => ByokConfig(
+    preset: _byokPreset,
+    baseUrl: _byokBaseUrlController.text.trim(),
+    model: _byokModelController.text.trim(),
+  );
+
+  ByokCredentials _buildDraftByokCredentials() {
+    final headers = ByokCredentials.parseCustomHeadersText(
+      _byokHeadersController.text,
+    );
+    return ByokCredentials(
+      apiKey: _byokApiKeyController.text.trim(),
+      customHeaders: headers,
+    );
+  }
+
+  Future<void> _saveByokSettings() async {
+    if (_byokSaving) return;
+    setState(() {
+      _byokSaving = true;
+      _byokProbeResult = null;
+    });
+    try {
+      final creds = _buildDraftByokCredentials();
+      await widget.coordinator.saveByokSettings(
+        config: _buildDraftByokConfig(),
+        credentials: creds,
+      );
+      if (!mounted) return;
+      setState(() {
+        _byokSaving = false;
+        _byokProbeResult = const ByokProbeResult(
+          ok: true,
+          message: 'BYOK endpoint saved; secrets stored strictly in Keystore.',
+        );
+      });
+    } on ArgumentError catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _byokSaving = false;
+        _byokProbeResult = ByokProbeResult(
+          ok: false,
+          message: err.message?.toString() ?? 'Check BYOK settings.',
+        );
+      });
+    } on Object catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _byokSaving = false;
+        _byokProbeResult = ByokProbeResult(
+          ok: false,
+          message: 'Could not save BYOK settings: $err',
+        );
+      });
+    }
+  }
+
+  Future<void> _clearByokSecrets() async {
+    await widget.coordinator.clearByokCredentials();
+    if (!mounted) return;
+    setState(() {
+      _byokApiKeyController.clear();
+      _byokHeadersController.clear();
+      _byokProbeResult = const ByokProbeResult(
+        ok: true,
+        message: 'Stored BYOK secrets wiped from Secure Storage.',
+      );
+    });
+  }
+
+  Future<void> _testByokConnection() async {
+    if (_byokTesting) return;
+    setState(() {
+      _byokTesting = true;
+      _byokProbeResult = null;
+    });
+    try {
+      final creds = _buildDraftByokCredentials();
+      final result = await widget.coordinator.testByokConnection(
+        draftConfig: _buildDraftByokConfig(),
+        draftCredentials: creds,
+      );
+      if (!mounted) return;
+      setState(() {
+        _byokTesting = false;
+        _byokProbeResult = result;
+      });
+    } on ArgumentError catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _byokTesting = false;
+        _byokProbeResult = ByokProbeResult(
+          ok: false,
+          message: err.message?.toString() ?? 'Invalid header format.',
+        );
+      });
     }
   }
 
@@ -185,6 +323,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   onToggleMaskLockScreen: (value) =>
                       _patchPrefs((p) => p.copyWith(maskLockScreen: value)),
                   onOpenQuietHours: _openQuietHours,
+                ),
+                const SizedBox(height: 18),
+                _ByokSection(
+                  accent: accent,
+                  preset: _byokPreset,
+                  baseUrlController: _byokBaseUrlController,
+                  apiKeyController: _byokApiKeyController,
+                  modelController: _byokModelController,
+                  headersController: _byokHeadersController,
+                  obscureKey: _obscureByokKey,
+                  saving: _byokSaving,
+                  testing: _byokTesting,
+                  probeResult: _byokProbeResult,
+                  onSelectPreset: _selectByokPreset,
+                  onUrlChanged: () => setState(() {}),
+                  onToggleObscureKey: () =>
+                      setState(() => _obscureByokKey = !_obscureByokKey),
+                  onSave: _saveByokSettings,
+                  onClearSecrets: _clearByokSecrets,
+                  onTestConnection: _testByokConnection,
                 ),
                 const SizedBox(height: 18),
                 _BackupSection(
@@ -422,6 +580,223 @@ class _AudioPrivacySection extends StatelessWidget {
                       : 'Configure Quiet Hours',
                 ),
               ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ByokSection extends StatelessWidget {
+  const _ByokSection({
+    required this.accent,
+    required this.preset,
+    required this.baseUrlController,
+    required this.apiKeyController,
+    required this.modelController,
+    required this.headersController,
+    required this.obscureKey,
+    required this.saving,
+    required this.testing,
+    required this.probeResult,
+    required this.onSelectPreset,
+    required this.onUrlChanged,
+    required this.onToggleObscureKey,
+    required this.onSave,
+    required this.onClearSecrets,
+    required this.onTestConnection,
+  });
+
+  final Color accent;
+  final ByokPreset preset;
+  final TextEditingController baseUrlController;
+  final TextEditingController apiKeyController;
+  final TextEditingController modelController;
+  final TextEditingController headersController;
+  final bool obscureKey;
+  final bool saving;
+  final bool testing;
+  final ByokProbeResult? probeResult;
+  final ValueChanged<ByokPreset> onSelectPreset;
+  final VoidCallback onUrlChanged;
+  final VoidCallback onToggleObscureKey;
+  final VoidCallback onSave;
+  final VoidCallback onClearSecrets;
+  final VoidCallback onTestConnection;
+
+  @override
+  Widget build(BuildContext context) {
+    final trimmedUrl = baseUrlController.text.trim();
+    final urlAssessment = trimmedUrl.isEmpty
+        ? null
+        : EndpointUrlPolicy.evaluate(trimmedUrl);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SectionTitle('BYOK AI PROVIDER (OPTIONAL)', accent: accent),
+        const SizedBox(height: 8),
+        RetroSurfaceCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Configure any OpenAI-compatible endpoint. Secrets live strictly in Android Keystore and are excluded from SQLite & backups.',
+                style: TextStyle(fontSize: 12, color: TooDooColors.textMuted),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final item in ByokPreset.values)
+                    RetroTogglePill(
+                      key: Key('byok_preset_${item.storageKey}'),
+                      label: item.label,
+                      selected: preset == item,
+                      activeColor: accent,
+                      fontSize: 11,
+                      onTap: () => onSelectPreset(item),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('byok_base_url_field'),
+                controller: baseUrlController,
+                onChanged: (_) => onUrlChanged(),
+                decoration: const InputDecoration(
+                  labelText: 'Base URL',
+                  hintText: 'https://api.openai.com/v1',
+                ),
+              ),
+              if (urlAssessment != null && urlAssessment.isCleartextLan) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Container(
+                    key: const Key('byok_unencrypted_lan_badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: TooDooColors.amberAccent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: TooDooColors.amberAccent.withValues(alpha: 0.65),
+                      ),
+                    ),
+                    child: Text(
+                      'Unencrypted LAN',
+                      style: TooDooTheme.monoNumeric.copyWith(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: TooDooColors.amberAccent,
+                      ),
+                    ),
+                  ),
+                ),
+              ] else if (urlAssessment != null && !urlAssessment.allowed) ...[
+                const SizedBox(height: 6),
+                Text(
+                  urlAssessment.reason ?? 'Invalid endpoint URL.',
+                  key: const Key('byok_url_policy_error'),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: TooDooColors.urgencyCoral,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('byok_model_field'),
+                controller: modelController,
+                decoration: const InputDecoration(
+                  labelText: 'Model',
+                  hintText: 'gpt-4o-mini',
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('byok_api_key_field'),
+                controller: apiKeyController,
+                obscureText: obscureKey,
+                decoration: InputDecoration(
+                  labelText: 'API Key (Keystore only)',
+                  hintText: 'sk-...',
+                  suffixIcon: IconButton(
+                    tooltip: obscureKey ? 'Show key' : 'Hide key',
+                    onPressed: onToggleObscureKey,
+                    icon: Icon(
+                      obscureKey
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                      size: 18,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('byok_custom_headers_field'),
+                controller: headersController,
+                maxLines: 2,
+                minLines: 1,
+                decoration: const InputDecoration(
+                  labelText: 'Custom Headers (optional, Keystore only)',
+                  hintText: 'X-Title: TooDoo',
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton(
+                      key: const Key('byok_save_button'),
+                      onPressed: saving ? null : onSave,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: accent,
+                        foregroundColor: TooDooColors.canvas,
+                      ),
+                      child: Text(saving ? 'Saving...' : 'Save BYOK'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton(
+                      key: const Key('byok_test_connection_button'),
+                      onPressed: testing ? null : onTestConnection,
+                      style: OutlinedButton.styleFrom(
+                        side: const BorderSide(color: TooDooColors.border),
+                        foregroundColor: TooDooColors.textPrimary,
+                      ),
+                      child: Text(testing ? 'Testing...' : 'Test Connection'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  key: const Key('byok_clear_secrets_button'),
+                  onPressed: onClearSecrets,
+                  child: const Text('Wipe Stored Secrets'),
+                ),
+              ),
+              if (probeResult != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  probeResult!.message,
+                  key: const Key('byok_test_status'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: probeResult!.ok ? accent : TooDooColors.urgencyCoral,
+                  ),
+                ),
+              ],
             ],
           ),
         ),

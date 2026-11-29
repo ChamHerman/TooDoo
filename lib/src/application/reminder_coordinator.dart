@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../data/assistant_http_client.dart';
 import '../data/reminder_repository.dart';
 import '../domain/app_preferences.dart';
 import '../domain/assistant_models.dart';
+import '../domain/byok_config.dart';
 import '../domain/id_generator.dart';
 import '../domain/platform_contracts.dart';
 import '../domain/speech_contracts.dart';
@@ -36,12 +39,14 @@ class ReminderCoordinator extends ChangeNotifier {
     required PlatformBridge platformBridge,
     SecureStorage? secureStorage,
     SpeechBridge? speechBridge,
+    AssistantHttpClient? assistantHttpClient,
   }) : this._internal(
          repository,
          clock,
          platformBridge,
          secureStorage ?? MemorySecureStorage(),
          speechBridge ?? const NoopSpeechBridge(),
+         assistantHttpClient ?? const DartIoAssistantHttpClient(),
        );
 
   ReminderCoordinator._internal(
@@ -50,6 +55,7 @@ class ReminderCoordinator extends ChangeNotifier {
     this._platformBridge,
     this._secureStorage,
     this._speechBridge,
+    this._assistantHttpClient,
   );
 
   final SqliteReminderRepository _repository;
@@ -57,14 +63,18 @@ class ReminderCoordinator extends ChangeNotifier {
   final PlatformBridge _platformBridge;
   final SecureStorage _secureStorage;
   final SpeechBridge _speechBridge;
+  final AssistantHttpClient _assistantHttpClient;
   final BackupService _backupService = const BackupService();
 
   SecureStorage get secureStorage => _secureStorage;
   SpeechBridge get speechBridge => _speechBridge;
+  AssistantHttpClient get assistantHttpClient => _assistantHttpClient;
 
   List<Reminder> _timelineReminders = const [];
   QuietHoursConfig _quietHours = const QuietHoursConfig();
   AppPreferences _preferences = const AppPreferences();
+  ByokConfig _byokConfig = const ByokConfig();
+  ByokCredentials _byokCredentials = const ByokCredentials();
   HealthCheckStatus _healthCheckStatus = const HealthCheckStatus.healthy();
   Future<void> _operationChain = Future<void>.value();
   Set<String>? _presentedIdsRecorder;
@@ -91,6 +101,12 @@ class ReminderCoordinator extends ChangeNotifier {
 
   /// Current non-secret [AppPreferences].
   AppPreferences get preferences => _preferences;
+
+  /// Current non-secret [ByokConfig] endpoint/model metadata.
+  ByokConfig get byokConfig => _byokConfig;
+
+  /// Current BYOK credentials persisted strictly via [SecureStorage].
+  ByokCredentials get byokCredentials => _byokCredentials;
 
   /// Latest OS readiness snapshot from [PlatformBridge].
   HealthCheckStatus get healthCheckStatus => _healthCheckStatus;
@@ -180,6 +196,8 @@ class ReminderCoordinator extends ChangeNotifier {
       _platformBridge.setDatabaseChangedHandler(syncFromDatabase);
       _quietHours = await _repository.loadQuietHours();
       _preferences = await _repository.loadPreferences();
+      _byokConfig = await _repository.loadByokConfig();
+      _byokCredentials = await _loadByokCredentialsFromSecureStorage();
       await _refreshHealthCheckLocked(notify: false);
       await _cleanupExpiredDeletedRemindersLocked();
       await _reloadTimeline();
@@ -208,6 +226,8 @@ class ReminderCoordinator extends ChangeNotifier {
       final previousTimeline = _timelineReminders;
       _quietHours = await _repository.loadQuietHours();
       _preferences = await _repository.loadPreferences();
+      _byokConfig = await _repository.loadByokConfig();
+      _byokCredentials = await _loadByokCredentialsFromSecureStorage();
       await _reloadTimeline();
       if (!_timelineStatesEqual(previousTimeline, _timelineReminders)) {
         notifyListeners();
@@ -286,6 +306,109 @@ class ReminderCoordinator extends ChangeNotifier {
     });
   }
 
+  Future<ByokCredentials> _loadByokCredentialsFromSecureStorage() async {
+    try {
+      final apiKey =
+          (await _secureStorage.readSecret(ByokCredentials.secureApiKeyKey)) ??
+          '';
+      final headersRaw = await _secureStorage.readSecret(
+        ByokCredentials.secureCustomHeadersKey,
+      );
+      var customHeaders = const <String, String>{};
+      if (headersRaw != null && headersRaw.trim().isNotEmpty) {
+        final decoded = jsonDecode(headersRaw);
+        if (decoded is Map) {
+          customHeaders = Map.unmodifiable({
+            for (final entry in decoded.entries)
+              entry.key.toString(): entry.value.toString(),
+          });
+        }
+      }
+      return ByokCredentials(apiKey: apiKey, customHeaders: customHeaders);
+    } on Object {
+      // Never block local Reminder loading if Keystore secrets are unreadable.
+      return const ByokCredentials();
+    }
+  }
+
+  /// Validates endpoint URL rules and persists non-secret BYOK metadata in
+  /// SQLite while isolating [credentials] strictly in [SecureStorage].
+  Future<void> saveByokSettings({
+    required ByokConfig config,
+    required ByokCredentials credentials,
+  }) {
+    return _enqueue(() async {
+      final trimmedUrl = config.baseUrl.trim();
+      final normalized = config.copyWith(
+        baseUrl: trimmedUrl,
+        model: config.model.trim(),
+      );
+      if (trimmedUrl.isNotEmpty) {
+        final assessment = EndpointUrlPolicy.evaluate(trimmedUrl);
+        if (!assessment.allowed) {
+          throw ArgumentError(assessment.reason ?? 'Invalid endpoint URL');
+        }
+        if (!await _platformBridge.isEndpointUrlAllowed(trimmedUrl)) {
+          throw ArgumentError(
+            'Native Android URL policy blocked this endpoint.',
+          );
+        }
+      }
+
+      await _repository.saveByokConfig(normalized);
+
+      final trimmedKey = credentials.apiKey.trim();
+      if (trimmedKey.isEmpty) {
+        await _secureStorage.deleteSecret(ByokCredentials.secureApiKeyKey);
+      } else {
+        await _secureStorage.writeSecret(
+          ByokCredentials.secureApiKeyKey,
+          trimmedKey,
+        );
+      }
+      if (credentials.customHeaders.isEmpty) {
+        await _secureStorage.deleteSecret(
+          ByokCredentials.secureCustomHeadersKey,
+        );
+      } else {
+        await _secureStorage.writeSecret(
+          ByokCredentials.secureCustomHeadersKey,
+          jsonEncode(credentials.customHeaders),
+        );
+      }
+
+      _byokConfig = normalized;
+      _byokCredentials = ByokCredentials(
+        apiKey: trimmedKey,
+        customHeaders: Map.unmodifiable(credentials.customHeaders),
+      );
+      notifyListeners();
+    });
+  }
+
+  /// Deletes all sensitive BYOK credentials from [SecureStorage].
+  Future<void> clearByokCredentials() {
+    return _enqueue(() async {
+      await _secureStorage.deleteSecret(ByokCredentials.secureApiKeyKey);
+      await _secureStorage.deleteSecret(ByokCredentials.secureCustomHeadersKey);
+      _byokCredentials = const ByokCredentials();
+      notifyListeners();
+    });
+  }
+
+  /// Runs a minimal 1-token `/chat/completions` probe against BYOK settings.
+  Future<ByokProbeResult> testByokConnection({
+    ByokConfig? draftConfig,
+    ByokCredentials? draftCredentials,
+  }) {
+    return ByokConnectionProbe.run(
+      config: draftConfig ?? _byokConfig,
+      credentials: draftCredentials ?? _byokCredentials,
+      platformBridge: _platformBridge,
+      httpClient: _assistantHttpClient,
+    );
+  }
+
   /// Queries OS readiness status via [PlatformBridge].
   Future<HealthCheckStatus> refreshHealthCheck({bool notify = true}) {
     return _enqueue(() => _refreshHealthCheckLocked(notify: notify));
@@ -327,6 +450,7 @@ class ReminderCoordinator extends ChangeNotifier {
         quietHours: _quietHours,
         preferences: _preferences,
         exportedAt: _clock.now(),
+        byokConfig: _byokConfig,
       );
     });
   }
@@ -345,9 +469,11 @@ class ReminderCoordinator extends ChangeNotifier {
         occurrences: snapshot.occurrences,
         quietHours: snapshot.quietHours,
         preferences: snapshot.preferences,
+        byokConfig: snapshot.byokConfig,
       );
       _quietHours = snapshot.quietHours;
       _preferences = snapshot.preferences;
+      _byokConfig = snapshot.byokConfig ?? const ByokConfig();
 
       for (final id in previousIds) {
         await _platformBridge.cancelTrigger(id);

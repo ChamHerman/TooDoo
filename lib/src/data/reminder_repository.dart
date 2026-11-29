@@ -1,6 +1,7 @@
 import 'package:sqflite/sqflite.dart';
 
 import '../domain/app_preferences.dart';
+import '../domain/byok_config.dart';
 import '../domain/quiet_hours.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
@@ -214,6 +215,24 @@ class SqliteReminderRepository {
     );
   }
 
+  /// Loads non-secret [ByokConfig] endpoint/preset/model metadata from SQLite.
+  Future<ByokConfig> loadByokConfig() async {
+    final rows = await _db.query('byok_config', where: 'id = 1', limit: 1);
+    if (rows.isEmpty) {
+      return const ByokConfig();
+    }
+    return ByokConfig.fromSqlMap(rows.first);
+  }
+
+  /// Persists non-secret [ByokConfig] metadata without storing secrets.
+  Future<void> saveByokConfig(ByokConfig config) async {
+    await _db.insert(
+      'byok_config',
+      config.toSqlMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
   /// Lists every [Reminder] row (all states including Completed/Archived/Deleted)
   /// with its optional [ScheduleRule] for JSON backup export.
   Future<List<Reminder>> listAllReminders() async {
@@ -254,6 +273,7 @@ class SqliteReminderRepository {
     required List<Occurrence> occurrences,
     required QuietHoursConfig quietHours,
     required AppPreferences preferences,
+    ByokConfig? byokConfig,
   }) async {
     preferences.validate();
     await _db.transaction((txn) async {
@@ -262,6 +282,7 @@ class SqliteReminderRepository {
       await txn.delete('reminders');
       await txn.delete('quiet_hours_config');
       await txn.delete('app_preferences');
+      await txn.delete('byok_config');
 
       for (final reminder in reminders) {
         await txn.insert('reminders', reminder.toSqlMap());
@@ -275,6 +296,9 @@ class SqliteReminderRepository {
       }
       await txn.insert('quiet_hours_config', quietHours.toSqlMap());
       await txn.insert('app_preferences', preferences.toSqlMap());
+      if (byokConfig != null && byokConfig.hasAnyValue) {
+        await txn.insert('byok_config', byokConfig.toSqlMap());
+      }
     });
   }
 

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../domain/app_preferences.dart';
+import '../domain/byok_config.dart';
 import '../domain/quiet_hours.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
@@ -24,6 +25,7 @@ class BackupSnapshot {
     required this.occurrences,
     required this.quietHours,
     required this.preferences,
+    this.byokConfig,
   });
 
   final int schemaVersion;
@@ -32,6 +34,7 @@ class BackupSnapshot {
   final List<Occurrence> occurrences;
   final QuietHoursConfig quietHours;
   final AppPreferences preferences;
+  final ByokConfig? byokConfig;
 }
 
 /// Pure Dart serializer/validator for non-secret local SQLite JSON backups.
@@ -47,6 +50,7 @@ class BackupService {
     required QuietHoursConfig quietHours,
     required AppPreferences preferences,
     required DateTime exportedAt,
+    ByokConfig? byokConfig,
   }) {
     final serializedReminders = <Map<String, Object?>>[];
     final serializedRules = <Map<String, Object?>>[];
@@ -67,6 +71,8 @@ class BackupService {
       'occurrences': occurrences.map((o) => o.toSqlMap()).toList(),
       'quietHours': quietHours.toJsonMap(),
       'preferences': preferences.toJsonMap(),
+      if (byokConfig != null && byokConfig.hasAnyValue)
+        'byokConfig': byokConfig.toJsonMap(),
     };
     return const JsonEncoder.withIndent('  ').convert(payload);
   }
@@ -96,6 +102,10 @@ class BackupService {
       final occurrences = _decodeOccurrences(occurrencesRaw, reminderIds);
       final quietHours = _decodeQuietHours(quietHoursRaw);
       final preferences = _decodePreferences(preferencesRaw);
+      final byokRaw = decoded['byokConfig'];
+      final byokConfig = byokRaw is Map<String, dynamic>
+          ? ByokConfig.fromJsonMap(byokRaw.cast<String, Object?>())
+          : null;
 
       return BackupSnapshot(
         schemaVersion: schemaVersion,
@@ -104,6 +114,7 @@ class BackupService {
         occurrences: occurrences,
         quietHours: quietHours,
         preferences: preferences,
+        byokConfig: byokConfig,
       );
     } on BackupValidationException {
       rethrow;
