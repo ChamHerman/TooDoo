@@ -116,6 +116,9 @@ class RecordingPlatformBridge implements PlatformBridge {
   void setNotificationTapHandler(
     Future<void> Function(String reminderId)? handler,
   ) {}
+
+  @override
+  void setHealthCheckChangedHandler(Future<void> Function()? handler) {}
 }
 
 void main() {

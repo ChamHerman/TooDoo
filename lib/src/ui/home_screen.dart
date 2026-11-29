@@ -35,7 +35,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _tickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       _refreshDueAndCountdown();
     });
-    _schedulePendingTapConsume();
+    _scheduleTapConsume();
   }
 
   @override
@@ -44,7 +44,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (oldWidget.coordinator != widget.coordinator) {
       oldWidget.coordinator.removeListener(_onCoordinatorChanged);
       widget.coordinator.addListener(_onCoordinatorChanged);
-      _schedulePendingTapConsume();
+      _scheduleTapConsume();
     }
   }
 
@@ -57,25 +57,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _onCoordinatorChanged() {
-    if (widget.coordinator.pendingTapReminderId != null) {
-      _schedulePendingTapConsume();
+    if (widget.coordinator.queuedTapReminderId != null) {
+      _scheduleTapConsume();
     }
   }
 
-  void _schedulePendingTapConsume() {
-    if (widget.coordinator.pendingTapReminderId == null) {
+  void _scheduleTapConsume() {
+    if (widget.coordinator.queuedTapReminderId == null) {
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _consumePendingTap();
+      _consumeQueuedTap();
     });
   }
 
-  Future<void> _consumePendingTap() async {
+  Future<void> _consumeQueuedTap() async {
     if (!mounted) {
       return;
     }
-    final reminderId = widget.coordinator.consumePendingTapReminderId();
+    final reminderId = widget.coordinator.consumeQueuedTapReminderId();
     if (reminderId == null) {
       return;
     }
@@ -86,6 +86,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     final target = await widget.coordinator.findReminderById(reminderId);
     if (!mounted || target == null) {
+      return;
+    }
+    final isActionableState =
+        target.state == ReminderState.scheduled ||
+        target.state == ReminderState.due ||
+        target.state == ReminderState.snoozed;
+    if (!isActionableState) {
       return;
     }
     await _openQuickCreate(context, existing: target);

@@ -12,20 +12,28 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   final MethodChannel _channel;
   Future<void> Function(String reminderId)? _tapHandler;
+  Future<void> Function()? _healthCheckChangedHandler;
+  String? _bufferedTapReminderId;
 
   Future<dynamic> _handleIncomingCall(MethodCall call) async {
     if (call.method == 'onNotificationTapped') {
       final args = call.arguments as Map?;
-      final reminderId = args?['reminderId'] as String?;
-      if (reminderId != null && _tapHandler != null) {
-        await _tapHandler!(reminderId);
+      final reminderId = (args?['reminderId'] as String?)?.trim();
+      if (reminderId != null && reminderId.isNotEmpty) {
+        if (_tapHandler != null) {
+          await _tapHandler!(reminderId);
+        } else {
+          _bufferedTapReminderId = reminderId;
+        }
       }
+    } else if (call.method == 'onHealthCheckChanged') {
+      await _healthCheckChangedHandler?.call();
     }
     return null;
   }
 
-  Map<String, Object?> _encodeDuePayload(DueNotificationPayload payload) {
-    return {
+  Future<void> _invokeDue(String method, DueNotificationPayload payload) {
+    return _channel.invokeMethod<void>(method, {
       'reminderId': payload.reminderId,
       'title': payload.title,
       'alertMode': payload.alertMode.storageKey,
@@ -36,7 +44,11 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       'lockScreenTitle': payload.lockScreenTitle,
       'chimeId': payload.chimeId,
       'vibrationOnly': payload.vibrationOnly,
-    };
+    });
+  }
+
+  Future<void> _invokeWithReminderId(String method, String reminderId) {
+    return _channel.invokeMethod<void>(method, {'reminderId': reminderId});
   }
 
   @override
@@ -54,57 +66,32 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<void> cancelTrigger(String reminderId) async {
-    await _channel.invokeMethod<void>('cancelTrigger', {
-      'reminderId': reminderId,
-    });
-  }
+  Future<void> cancelTrigger(String reminderId) =>
+      _invokeWithReminderId('cancelTrigger', reminderId);
 
   @override
-  Future<void> showNormalNotification(DueNotificationPayload payload) async {
-    await _channel.invokeMethod<void>(
-      'showNormalNotification',
-      _encodeDuePayload(payload),
-    );
-  }
+  Future<void> showNormalNotification(DueNotificationPayload payload) =>
+      _invokeDue('showNormalNotification', payload);
 
   @override
-  Future<void> showStickyNotification(DueNotificationPayload payload) async {
-    await _channel.invokeMethod<void>(
-      'showStickyNotification',
-      _encodeDuePayload(payload),
-    );
-  }
+  Future<void> showStickyNotification(DueNotificationPayload payload) =>
+      _invokeDue('showStickyNotification', payload);
 
   @override
-  Future<void> sendFollowUpNag(DueNotificationPayload payload) async {
-    await _channel.invokeMethod<void>(
-      'sendFollowUpNag',
-      _encodeDuePayload(payload),
-    );
-  }
+  Future<void> sendFollowUpNag(DueNotificationPayload payload) =>
+      _invokeDue('sendFollowUpNag', payload);
 
   @override
-  Future<void> cancelNotification(String reminderId) async {
-    await _channel.invokeMethod<void>('cancelNotification', {
-      'reminderId': reminderId,
-    });
-  }
+  Future<void> cancelNotification(String reminderId) =>
+      _invokeWithReminderId('cancelNotification', reminderId);
 
   @override
-  Future<void> startAlarmAlert(DueNotificationPayload payload) async {
-    await _channel.invokeMethod<void>(
-      'startAlarmAlert',
-      _encodeDuePayload(payload),
-    );
-  }
+  Future<void> startAlarmAlert(DueNotificationPayload payload) =>
+      _invokeDue('startAlarmAlert', payload);
 
   @override
-  Future<void> stopAlarmAlert(String reminderId) async {
-    await _channel.invokeMethod<void>('stopAlarmAlert', {
-      'reminderId': reminderId,
-    });
-  }
+  Future<void> stopAlarmAlert(String reminderId) =>
+      _invokeWithReminderId('stopAlarmAlert', reminderId);
 
   @override
   Future<HealthCheckStatus> getHealthCheckStatus() async {
@@ -139,5 +126,15 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     Future<void> Function(String reminderId)? handler,
   ) {
     _tapHandler = handler;
+    final buffered = _bufferedTapReminderId;
+    if (handler != null && buffered != null) {
+      _bufferedTapReminderId = null;
+      handler(buffered);
+    }
+  }
+
+  @override
+  void setHealthCheckChangedHandler(Future<void> Function()? handler) {
+    _healthCheckChangedHandler = handler;
   }
 }

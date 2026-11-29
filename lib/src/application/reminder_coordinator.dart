@@ -51,7 +51,8 @@ class ReminderCoordinator extends ChangeNotifier {
   HealthCheckStatus _healthCheckStatus = const HealthCheckStatus.healthy();
   Future<void> _operationChain = Future<void>.value();
   Set<String>? _presentedIdsRecorder;
-  String? _pendingTapReminderId;
+  String? _queuedTapReminderId;
+  String? _suppressedAlertReminderId;
 
   Future<T> _enqueue<T>(Future<T> Function() action) {
     final completer = Completer<T>();
@@ -77,31 +78,39 @@ class ReminderCoordinator extends ChangeNotifier {
   /// Latest OS readiness snapshot from [PlatformBridge].
   HealthCheckStatus get healthCheckStatus => _healthCheckStatus;
 
-  /// Non-null when a notification tap deep-link is waiting to open in the UI.
-  String? get pendingTapReminderId => _pendingTapReminderId;
+  /// Non-null when a notification tap deep-link is queued for the UI.
+  String? get queuedTapReminderId => _queuedTapReminderId;
 
-  /// Consumes and clears any pending notification tap target ID.
-  String? consumePendingTapReminderId() {
-    final id = _pendingTapReminderId;
-    _pendingTapReminderId = null;
+  /// Consumes and clears any queued notification tap target ID.
+  String? consumeQueuedTapReminderId() {
+    final id = _queuedTapReminderId;
+    _queuedTapReminderId = null;
     return id;
   }
 
-  /// Looks up a reminder by [id] from current timeline or SQLite storage.
+  /// Looks up a reminder by [id] from timeline cache or serialized SQLite storage.
   Future<Reminder?> findReminderById(String id) {
     for (final r in _timelineReminders) {
       if (r.id == id) {
         return Future.value(r);
       }
     }
-    return _repository.findById(id);
+    return _enqueue(() => _repository.findById(id));
   }
 
   Future<void> _handleTapFromBridge(String reminderId) {
     return _enqueue(() async {
-      await _fireDueRemindersLocked(notify: false);
+      _suppressedAlertReminderId = reminderId;
+      try {
+        await _fireDueRemindersLocked(
+          notify: false,
+          tappedReminderId: reminderId,
+        );
+      } finally {
+        _suppressedAlertReminderId = null;
+      }
       await _reloadTimeline();
-      _pendingTapReminderId = reminderId;
+      _queuedTapReminderId = reminderId;
       notifyListeners();
     });
   }
@@ -109,6 +118,7 @@ class ReminderCoordinator extends ChangeNotifier {
   @override
   void dispose() {
     _platformBridge.setNotificationTapHandler(null);
+    _platformBridge.setHealthCheckChangedHandler(null);
     super.dispose();
   }
 
@@ -143,19 +153,30 @@ class ReminderCoordinator extends ChangeNotifier {
       .toList(growable: false);
 
   /// Loads persisted reminders, Quiet Hours, preferences, and Health Check,
-  /// cleans up expired Trash, binds notification tap callbacks, and fires due triggers.
+  /// cleans up expired Trash, binds native callbacks, and fires due triggers.
   Future<void> initialize() {
     return _enqueue(() async {
       _platformBridge.setNotificationTapHandler(_handleTapFromBridge);
+      _platformBridge.setHealthCheckChangedHandler(() => refreshHealthCheck());
       _quietHours = await _repository.loadQuietHours();
       _preferences = await _repository.loadPreferences();
       await _refreshHealthCheckLocked(notify: false);
       await _cleanupExpiredDeletedRemindersLocked();
       await _reloadTimeline();
-      await _fireDueRemindersLocked(notify: false);
       final launchId = await _platformBridge.consumeLaunchReminderId();
       if (launchId != null && launchId.isNotEmpty) {
-        _pendingTapReminderId = launchId;
+        _suppressedAlertReminderId = launchId;
+        try {
+          await _fireDueRemindersLocked(
+            notify: false,
+            tappedReminderId: launchId,
+          );
+        } finally {
+          _suppressedAlertReminderId = null;
+        }
+        _queuedTapReminderId = launchId;
+      } else {
+        await _fireDueRemindersLocked(notify: false);
       }
       notifyListeners();
     });
@@ -199,7 +220,7 @@ class ReminderCoordinator extends ChangeNotifier {
       _preferences = preferences;
       if (displayChanged) {
         await _rescheduleNextTriggers();
-        await _refreshStickyDueNotifications();
+        await _refreshDueNotifications();
       }
       notifyListeners();
     });
@@ -213,9 +234,16 @@ class ReminderCoordinator extends ChangeNotifier {
   Future<HealthCheckStatus> _refreshHealthCheckLocked({
     required bool notify,
   }) async {
+    final previous = _healthCheckStatus;
     final next = await _platformBridge.getHealthCheckStatus();
-    if (next != _healthCheckStatus) {
+    if (next != previous) {
       _healthCheckStatus = next;
+      if (!previous.exactAlarmsAllowed && next.exactAlarmsAllowed) {
+        await _rescheduleNextTriggers();
+      }
+      if (!previous.notificationsGranted && next.notificationsGranted) {
+        await _refreshDueNotifications();
+      }
       if (notify) {
         notifyListeners();
       }
@@ -311,9 +339,10 @@ class ReminderCoordinator extends ChangeNotifier {
     }
   }
 
-  Future<void> _refreshStickyDueNotifications() async {
+  Future<void> _refreshDueNotifications() async {
     for (final reminder in _timelineReminders) {
-      if (reminder.state == ReminderState.due && reminder.sticky) {
+      if (reminder.state == ReminderState.due &&
+          (reminder.sticky || reminder.alertMode == AlertMode.normal)) {
         await _presentDueAlert(reminder, silent: true);
       }
     }
@@ -614,7 +643,10 @@ class ReminderCoordinator extends ChangeNotifier {
     return _enqueue(() => _fireDueRemindersLocked(notify: true));
   }
 
-  Future<bool> _fireDueRemindersLocked({required bool notify}) async {
+  Future<bool> _fireDueRemindersLocked({
+    required bool notify,
+    String? tappedReminderId,
+  }) async {
     final now = _clock.now();
     final candidates = await _repository.listByStates([
       ReminderState.scheduled,
@@ -657,7 +689,10 @@ class ReminderCoordinator extends ChangeNotifier {
         continue;
       }
 
-      if (reminder.scheduledAt.isAfter(now)) {
+      final isTapWithinDrift =
+          reminder.id == tappedReminderId &&
+          !reminder.scheduledAt.isAfter(now.add(const Duration(seconds: 5)));
+      if (reminder.scheduledAt.isAfter(now) && !isTapWithinDrift) {
         continue;
       }
 
@@ -1628,6 +1663,9 @@ class ReminderCoordinator extends ChangeNotifier {
     required bool silent,
   }) async {
     _presentedIdsRecorder?.add(reminder.id);
+    if (_suppressedAlertReminderId == reminder.id) {
+      return;
+    }
     final payload = _buildDuePayload(reminder, silent: silent);
     if (reminder.sticky) {
       await _platformBridge.showStickyNotification(payload);

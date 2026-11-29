@@ -8,15 +8,23 @@ import android.content.Intent
 
 /** Schedules exact or graceful fallback AlarmManager triggers without Play-banned permissions. */
 object TooDooAlarmScheduler {
+    private const val ALARM_REQUEST_CODE = 2001
+
+    private fun buildTriggerIntent(context: Context, reminderId: String): Intent =
+        Intent(context, AlarmTriggerReceiver::class.java).apply {
+            action = AlarmTriggerReceiver.ACTION_ALARM_TRIGGER
+            data = TooDooContract.reminderDataUri(reminderId)
+            identifier = reminderId
+        }
+
     fun scheduleTrigger(context: Context, request: TriggerRequest): Boolean {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val triggerIntent = Intent(context, AlarmTriggerReceiver::class.java).apply {
-            action = AlarmTriggerReceiver.ACTION_ALARM_TRIGGER
+        val triggerIntent = buildTriggerIntent(context, request.reminderId).apply {
             request.toNotificationPayload().writeExtras(this)
         }
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            TooDooNotificationHelper.notificationIdFor(request.reminderId),
+            ALARM_REQUEST_CODE,
             triggerIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -44,13 +52,10 @@ object TooDooAlarmScheduler {
 
     fun cancelTrigger(context: Context, reminderId: String) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, AlarmTriggerReceiver::class.java).apply {
-            action = AlarmTriggerReceiver.ACTION_ALARM_TRIGGER
-        }
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            TooDooNotificationHelper.notificationIdFor(reminderId),
-            intent,
+            ALARM_REQUEST_CODE,
+            buildTriggerIntent(context, reminderId),
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
         )
         if (pendingIntent != null) {
@@ -60,7 +65,10 @@ object TooDooAlarmScheduler {
     }
 }
 
-/** Receives AlarmManager trigger broadcasts and presents Due notifications. */
+/**
+ * Receives AlarmManager trigger broadcasts and presents Due notifications.
+ * Direct SQLite Quiet Hours reconciliation while cold-killed lands in Ticket #11.
+ */
 class AlarmTriggerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val payload = NotificationPayload.fromIntent(intent) ?: return

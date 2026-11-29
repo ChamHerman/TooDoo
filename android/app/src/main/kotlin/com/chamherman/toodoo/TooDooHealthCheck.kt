@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlarmManager
 import android.app.NotificationManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -43,20 +44,21 @@ object TooDooHealthCheck {
     }
 
     fun openSetting(activity: Activity?, context: Context, issue: String) {
+        val activeActivity = activity?.takeIf { !it.isFinishing && !it.isDestroyed }
         if (issue == "notificationsDenied" &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            activity != null
+            activeActivity != null
         ) {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val alreadyAsked = prefs.getBoolean(KEY_ASKED_NOTIF, false)
             val canShowRationale = ActivityCompat.shouldShowRequestPermissionRationale(
-                activity,
+                activeActivity,
                 Manifest.permission.POST_NOTIFICATIONS,
             )
             if (!alreadyAsked || canShowRationale) {
                 prefs.edit().putBoolean(KEY_ASKED_NOTIF, true).apply()
                 ActivityCompat.requestPermissions(
-                    activity,
+                    activeActivity,
                     arrayOf(Manifest.permission.POST_NOTIFICATIONS),
                     REQUEST_CODE_POST_NOTIFICATIONS,
                 )
@@ -64,13 +66,13 @@ object TooDooHealthCheck {
             }
         }
 
-        val intent = buildSettingIntent(context, issue)
-        if (activity != null) {
-            activity.startActivity(intent)
+        val primaryIntent = buildSettingIntent(context, issue)
+        val targetIntent = if (primaryIntent.resolveActivity(context.packageManager) != null) {
+            primaryIntent
         } else {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
+            buildAppDetailsIntent(context)
         }
+        launchSafely(activeActivity, context, targetIntent)
     }
 
     fun buildSettingIntent(context: Context, issue: String): Intent {
@@ -78,16 +80,51 @@ object TooDooHealthCheck {
         return when (issue) {
             "exactAlarmsDenied" -> Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri)
             "batteryOptimizationEnabled" -> {
-                val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri)
-                if (requestIntent.resolveActivity(context.packageManager) != null) {
-                    requestIntent
+                val batteryListIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                if (batteryListIntent.resolveActivity(context.packageManager) != null) {
+                    batteryListIntent
                 } else {
-                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    buildAppDetailsIntent(context)
                 }
             }
             else -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                 putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             }
+        }
+    }
+
+    private fun buildAppDetailsIntent(context: Context): Intent =
+        Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}"),
+        )
+
+    private fun launchSafely(activity: Activity?, context: Context, intent: Intent) {
+        try {
+            if (activity != null) {
+                activity.startActivity(intent)
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+            }
+        } catch (_: ActivityNotFoundException) {
+            launchAppDetailsFallback(activity, context)
+        } catch (_: SecurityException) {
+            launchAppDetailsFallback(activity, context)
+        }
+    }
+
+    private fun launchAppDetailsFallback(activity: Activity?, context: Context) {
+        val fallback = buildAppDetailsIntent(context)
+        try {
+            if (activity != null) {
+                activity.startActivity(fallback)
+            } else {
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(fallback)
+            }
+        } catch (_: RuntimeException) {
+            // No Settings handler available in host environment.
         }
     }
 }

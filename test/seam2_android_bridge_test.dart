@@ -13,7 +13,7 @@ import 'package:toodoo/src/platform/method_channel_platform_bridge.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('MethodChannelPlatformBridge serializes triggers, lock-screen notifications, Health Check calls, and tap callbacks', () async {
+  test('MethodChannelPlatformBridge serializes all bridge calls, buffers early taps, and handles Health Check updates', () async {
     final recordedCalls = <MethodCall>[];
     const channel = MethodChannel('com.chamherman.toodoo/platform');
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -37,10 +37,28 @@ void main() {
     });
 
     final bridge = MethodChannelPlatformBridge(channel: channel);
-    String? tappedId;
+
+    // Early tap arriving before setNotificationTapHandler attaches gets buffered.
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('onNotificationTapped', {
+              'reminderId': 'rem-buffered',
+            }),
+          ),
+          (_) {},
+        );
+
+    final receivedTaps = <String>[];
+    var healthCallbacks = 0;
     bridge.setNotificationTapHandler((id) async {
-      tappedId = id;
+      receivedTaps.add(id);
     });
+    bridge.setHealthCheckChangedHandler(() async {
+      healthCallbacks += 1;
+    });
+    expect(receivedTaps, ['rem-buffered']);
 
     await bridge.scheduleTrigger(
       PlatformTriggerRequest(
@@ -54,24 +72,35 @@ void main() {
         maskOnLockScreen: true,
       ),
     );
-    await bridge.showNormalNotification(
-      const DueNotificationPayload(
-        reminderId: 'rem-1',
-        title: 'Pay TARUMT fees',
-        alertMode: AlertMode.normal,
-        sticky: false,
-        maskOnLockScreen: true,
-        chimeId: 'phosphor_bell',
-        vibrationOnly: true,
-      ),
+    await bridge.cancelTrigger('rem-1');
+    const payload = DueNotificationPayload(
+      reminderId: 'rem-1',
+      title: 'Pay TARUMT fees',
+      alertMode: AlertMode.normal,
+      sticky: false,
+      maskOnLockScreen: true,
+      chimeId: 'phosphor_bell',
+      vibrationOnly: true,
     );
+    await bridge.showNormalNotification(payload);
+    await bridge.showStickyNotification(payload);
+    await bridge.sendFollowUpNag(payload);
+    await bridge.cancelNotification('rem-1');
+    await bridge.startAlarmAlert(payload);
+    await bridge.stopAlarmAlert('rem-1');
     final health = await bridge.getHealthCheckStatus();
     await bridge.openHealthCheckSetting(HealthCheckIssue.exactAlarmsDenied);
     final launchId = await bridge.consumeLaunchReminderId();
 
     expect(recordedCalls.map((c) => c.method), [
       'scheduleTrigger',
+      'cancelTrigger',
       'showNormalNotification',
+      'showStickyNotification',
+      'sendFollowUpNag',
+      'cancelNotification',
+      'startAlarmAlert',
+      'stopAlarmAlert',
       'getHealthCheckStatus',
       'openHealthCheckSetting',
       'consumeLaunchReminderId',
@@ -86,7 +115,7 @@ void main() {
     expect(scheduleArgs['vibrationOnly'], isTrue);
 
     final notifArgs = Map<String, Object?>.from(
-      recordedCalls[1].arguments! as Map,
+      recordedCalls[2].arguments! as Map,
     );
     expect(notifArgs['maskOnLockScreen'], isTrue);
     expect(notifArgs['lockScreenTitle'], '1 Reminder Due');
@@ -96,7 +125,7 @@ void main() {
     expect(health.batteryOptimizationExempt, isTrue);
     expect(launchId, 'rem-cold-tap');
 
-    // Simulate native Android -> Flutter tap invocation.
+    // Warm tap & Health Check update messages route directly when bound.
     await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .handlePlatformMessage(
           channel.name,
@@ -107,11 +136,20 @@ void main() {
           ),
           (_) {},
         );
-    expect(tappedId, 'rem-live');
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('onHealthCheckChanged', null),
+          ),
+          (_) {},
+        );
+    expect(receivedTaps, ['rem-buffered', 'rem-live']);
+    expect(healthCallbacks, 1);
   });
 
   testWidgets(
-    'tapping a notification body opens the targeted Reminder editor or focuses the combined Alarm queue card',
+    'cold-start launch tap, Settings unwind tap, alarm queue focus, and resolved-target filtering work cleanly',
     (tester) async {
       sqfliteFfiInit();
       final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
@@ -120,17 +158,40 @@ void main() {
       final clock = _MutableClock(() => now);
 
       Future<void> Function(String reminderId)? tapHandler;
-      String? pendingLaunchId;
+      String? coldLaunchId;
+      var shownNotifications = 0;
+
+      // Seed a reminder first, then initialize a fresh coordinator simulating cold launch from tap.
+      final seedBridge = _TapBridge(
+        onSetTapHandler: (_) {},
+        consumeLaunch: () async => null,
+      );
+      final seedCoordinator = ReminderCoordinator(
+        repository: repository,
+        clock: clock,
+        platformBridge: seedBridge,
+      );
+      await seedCoordinator.initialize();
+      final coldTarget = await seedCoordinator.createOneShotReminder(
+        OneShotReminderInput(
+          title: 'Cold launch target',
+          triggerAt: DateTime(2026, 11, 29, 10, 30),
+        ),
+      );
+      seedCoordinator.dispose();
+
+      coldLaunchId = coldTarget.id;
       final coordinator = ReminderCoordinator(
         repository: repository,
         clock: clock,
         platformBridge: _TapBridge(
           onSetTapHandler: (h) => tapHandler = h,
           consumeLaunch: () async {
-            final v = pendingLaunchId;
-            pendingLaunchId = null;
+            final v = coldLaunchId;
+            coldLaunchId = null;
             return v;
           },
+          onNotificationShown: () => shownNotifications += 1,
         ),
       );
       addTearDown(() async {
@@ -139,33 +200,42 @@ void main() {
       });
 
       await coordinator.initialize();
-      final solo = await coordinator.createOneShotReminder(
-        OneShotReminderInput(
-          title: 'Solo tap target',
-          triggerAt: DateTime(2026, 11, 29, 11, 0),
-        ),
-      );
-
       await tester.pumpWidget(TooDooApp(coordinator: coordinator));
       await tester.pumpAndSettle();
 
-      // Simulate notification tap for solo Reminder.
-      await tapHandler!(solo.id);
-      await tester.pumpAndSettle();
+      // Cold launch tap opens editor straight away.
       expect(find.text('EDIT REMINDER'), findsOneWidget);
-      final titleField = tester.widget<TextField>(
-        find.byKey(const Key('quick_create_title_field')),
-      );
-      expect(titleField.controller?.text, 'Solo tap target');
-
-      // Close editor and trigger two same-minute Alarm Reminders into ringing queue.
       Navigator.of(tester.element(find.text('EDIT REMINDER'))).pop();
       await tester.pumpAndSettle();
 
+      // Navigate into SettingsScreen, fire Scheduled solo reminder at trigger time, and simulate tap.
+      await tester.tap(find.byKey(const Key('thumb_settings_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('SETTINGS'), findsOneWidget);
+
+      now = DateTime(2026, 11, 29, 10, 30);
+      shownNotifications = 0;
+      await tapHandler!(coldTarget.id);
+      await tester.pumpAndSettle();
+
+      // Settings route unwound, editor opened directly, and tapped notification did not duplicate-post.
+      expect(find.text('SETTINGS'), findsNothing);
+      expect(find.text('EDIT REMINDER'), findsOneWidget);
+      expect(shownNotifications, 0);
+      Navigator.of(tester.element(find.text('EDIT REMINDER'))).pop();
+      await tester.pumpAndSettle();
+
+      // Completed reminder tap does not open editor.
+      await coordinator.completeReminder(coldTarget.id);
+      await tapHandler!(coldTarget.id);
+      await tester.pumpAndSettle();
+      expect(find.text('EDIT REMINDER'), findsNothing);
+
+      // Two same-minute Alarm Reminders into ringing queue keep combined Alarm Queue Card visible on tap.
       final alarm1 = await coordinator.createOneShotReminder(
         OneShotReminderInput(
           title: 'Morning alarm A',
-          triggerAt: DateTime(2026, 11, 29, 10, 5),
+          triggerAt: DateTime(2026, 11, 29, 10, 35),
           alertMode: AlertMode.alarm,
           sticky: true,
         ),
@@ -173,16 +243,15 @@ void main() {
       await coordinator.createOneShotReminder(
         OneShotReminderInput(
           title: 'Morning alarm B',
-          triggerAt: DateTime(2026, 11, 29, 10, 5),
+          triggerAt: DateTime(2026, 11, 29, 10, 35),
           alertMode: AlertMode.alarm,
           sticky: true,
         ),
       );
-      now = DateTime(2026, 11, 29, 10, 5);
+      now = DateTime(2026, 11, 29, 10, 35);
       await coordinator.fireDueReminders();
       await tester.pumpAndSettle();
 
-      // Tapping notification for queued Alarm keeps combined Alarm Queue Card visible instead of single editor.
       await tapHandler!(alarm1.id);
       await tester.pumpAndSettle();
       expect(find.text('EDIT REMINDER'), findsNothing);
@@ -213,11 +282,18 @@ class _TapBridge extends NoopPlatformBridge {
   const _TapBridge({
     required this.onSetTapHandler,
     required this.consumeLaunch,
+    this.onNotificationShown,
   });
 
   final void Function(Future<void> Function(String reminderId)? handler)
   onSetTapHandler;
   final Future<String?> Function() consumeLaunch;
+  final VoidCallback? onNotificationShown;
+
+  @override
+  Future<void> showNormalNotification(DueNotificationPayload payload) async {
+    onNotificationShown?.call();
+  }
 
   @override
   Future<String?> consumeLaunchReminderId() => consumeLaunch();

@@ -10,50 +10,92 @@ import androidx.core.app.NotificationCompat
 
 /** Builds and posts low-glare, privacy-aware Android notifications for Due Reminders. */
 object TooDooNotificationHelper {
-    private const val REDACTED_TEXT = "1 Reminder Due"
+    @Volatile
+    private var initializedPackage: String? = null
 
-    fun notificationIdFor(reminderId: String): Int {
-        val positive = reminderId.hashCode() and 0x7FFFFFFF
-        return if (positive == 0) 1 else positive
+    fun resetChannelCacheForTesting() {
+        initializedPackage = null
     }
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val normalChannel = NotificationChannel(
-            TooDooContract.CHANNEL_NORMAL,
-            "Reminders",
-            NotificationManager.IMPORTANCE_DEFAULT,
-        ).apply {
-            description = "Scheduled Reminders and Follow-Up Nags"
+        if (initializedPackage == context.packageName &&
+            manager.getNotificationChannel(TooDooContract.CHANNEL_ALARM_VIBRATE) != null
+        ) {
+            return
         }
-        val alarmChannel = NotificationChannel(
-            TooDooContract.CHANNEL_ALARM,
-            "Urgent Alarms",
-            NotificationManager.IMPORTANCE_HIGH,
-        ).apply {
-            description = "High-priority Alarm-mode Reminders"
-            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+
+        val channels = listOf(
+            NotificationChannel(
+                TooDooContract.CHANNEL_NORMAL,
+                "Reminders",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "Scheduled Reminders and Follow-Up Nags"
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
+            NotificationChannel(
+                TooDooContract.CHANNEL_NORMAL_VIBRATE,
+                "Reminders (Vibrate Only)",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "Vibration-only Reminders and Follow-Up Nags"
+                setSound(null, null)
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
+            NotificationChannel(
+                TooDooContract.CHANNEL_ALARM,
+                "Loud Alarms",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Loud Alarm-mode Reminders"
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
+            NotificationChannel(
+                TooDooContract.CHANNEL_ALARM_VIBRATE,
+                "Loud Alarms (Vibrate Only)",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Vibration-only Alarm-mode Reminders"
+                setSound(null, null)
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
+        )
+        channels.forEach { manager.createNotificationChannel(it) }
+        initializedPackage = context.packageName
+    }
+
+    fun channelIdFor(alertMode: String, vibrationOnly: Boolean): String {
+        val isAlarm = alertMode == "alarm"
+        return when {
+            isAlarm && vibrationOnly -> TooDooContract.CHANNEL_ALARM_VIBRATE
+            isAlarm -> TooDooContract.CHANNEL_ALARM
+            vibrationOnly -> TooDooContract.CHANNEL_NORMAL_VIBRATE
+            else -> TooDooContract.CHANNEL_NORMAL
         }
-        manager.createNotificationChannel(normalChannel)
-        manager.createNotificationChannel(alarmChannel)
     }
 
     fun buildDueNotification(context: Context, payload: NotificationPayload): Notification {
         ensureChannels(context)
         val isAlarm = payload.alertMode == "alarm"
-        val channelId = if (isAlarm) TooDooContract.CHANNEL_ALARM else TooDooContract.CHANNEL_NORMAL
+        val channelId = channelIdFor(payload.alertMode, payload.vibrationOnly)
         val contentTitle = if (payload.missedCount > 1) {
-            "TooDoo · Missed x${payload.missedCount}"
+            "TooDoo · Missed ×${payload.missedCount}"
         } else {
             "TooDoo"
         }
+
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = TooDooContract.reminderDataUri(payload.reminderId)
+            identifier = payload.reminderId
             putExtra(TooDooContract.EXTRA_REMINDER_ID, payload.reminderId)
         }
         val tapPendingIntent = PendingIntent.getActivity(
             context,
-            notificationIdFor(payload.reminderId),
+            TooDooContract.DUE_NOTIFICATION_ID,
             tapIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -77,7 +119,7 @@ object TooDooNotificationHelper {
             val publicVersion = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                 .setContentTitle("TooDoo")
-                .setContentText(REDACTED_TEXT)
+                .setContentText(payload.lockScreenTitle)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .build()
             builder
@@ -92,11 +134,15 @@ object TooDooNotificationHelper {
 
     fun postNotification(context: Context, payload: NotificationPayload) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(notificationIdFor(payload.reminderId), buildDueNotification(context, payload))
+        manager.notify(
+            payload.reminderId,
+            TooDooContract.DUE_NOTIFICATION_ID,
+            buildDueNotification(context, payload),
+        )
     }
 
     fun cancelNotification(context: Context, reminderId: String) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.cancel(notificationIdFor(reminderId))
+        manager.cancel(reminderId, TooDooContract.DUE_NOTIFICATION_ID)
     }
 }
