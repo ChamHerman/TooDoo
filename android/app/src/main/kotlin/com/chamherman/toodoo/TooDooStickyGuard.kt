@@ -122,6 +122,23 @@ object TooDooStickyGuard {
     }
 
     @Synchronized
+    fun dispatchDueAlert(
+        context: Context,
+        expectedGeneration: Long,
+        payload: NotificationPayload,
+    ): Boolean {
+        if (generationFor(context, payload.reminderId) != expectedGeneration) {
+            return false
+        }
+        if (payload.alertMode == TooDooStorageKeys.ALERT_ALARM && !payload.silent) {
+            TooDooAlarmPlaybackService.startAlarm(context, payload)
+        } else {
+            TooDooNotificationHelper.postNotification(context, payload)
+        }
+        return true
+    }
+
+    @Synchronized
     fun resetAllForTesting(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
     }

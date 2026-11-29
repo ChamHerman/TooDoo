@@ -9,6 +9,7 @@ import 'package:toodoo/src/data/reminder_repository.dart';
 import 'package:toodoo/src/domain/platform_contracts.dart';
 import 'package:toodoo/src/domain/reminder.dart';
 import 'package:toodoo/src/platform/method_channel_platform_bridge.dart';
+import 'package:toodoo/src/ui/health_check_banner.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -23,7 +24,9 @@ void main() {
             return <String, Object?>{
               'notificationsGranted': false,
               'exactAlarmsAllowed': false,
-              'batteryOptimizationExempt': true,
+              'batteryOptimizationExempt': false,
+              'oemManufacturer': 'xiaomi',
+              'oemGuidance': 'Xiaomi MIUI/HyperOS: Enable Autostart and set Battery saver to No restrictions in App info.',
             };
           }
           if (call.method == 'consumeLaunchReminderId') {
@@ -126,7 +129,9 @@ void main() {
 
     expect(health.notificationsGranted, isFalse);
     expect(health.exactAlarmsAllowed, isFalse);
-    expect(health.batteryOptimizationExempt, isTrue);
+    expect(health.batteryOptimizationExempt, isFalse);
+    expect(health.oemManufacturer, 'xiaomi');
+    expect(health.oemGuidance, contains('Autostart'));
     expect(launchId, 'rem-cold-tap');
 
     // Warm tap & Health Check update messages route directly when bound.
@@ -377,6 +382,51 @@ void main() {
         );
     expect(notifications, 1);
   });
+
+  testWidgets(
+    'HealthCheckBanner displays OEM guidance when restricted and stays hidden when healthy',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HealthCheckBanner(
+              status: const HealthCheckStatus(
+                batteryOptimizationExempt: false,
+                oemManufacturer: 'samsung',
+                oemGuidance: 'Samsung One UI: Open Battery settings and set TooDoo to Unrestricted.',
+              ),
+              onOpenIssue: (_) {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('health_check_banner')), findsOneWidget);
+      expect(
+        find.byKey(const Key('health_check_oem_guidance')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Samsung One UI'), findsOneWidget);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HealthCheckBanner(
+              status: const HealthCheckStatus(
+                notificationsGranted: true,
+                exactAlarmsAllowed: true,
+                batteryOptimizationExempt: true,
+                oemManufacturer: 'samsung',
+                oemGuidance: 'Samsung One UI: Open Battery settings and set TooDoo to Unrestricted.',
+              ),
+              onOpenIssue: (_) {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('health_check_banner')), findsNothing);
+      expect(find.byKey(const Key('health_check_oem_guidance')), findsNothing);
+    },
+  );
 }
 
 class _MutableClock implements Clock {

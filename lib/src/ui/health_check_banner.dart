@@ -94,6 +94,19 @@ class HealthCheckBanner extends StatelessWidget {
                 ],
               ),
             ),
+          if (!status.batteryOptimizationExempt &&
+              status.oemGuidance.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                status.oemGuidance,
+                key: const Key('health_check_oem_guidance'),
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: TooDooColors.textMuted,
+                ),
+              ),
+            ),
         ],
       ),
     );

@@ -40,6 +40,8 @@ class HealthCheckStatus {
     this.notificationsGranted = true,
     this.exactAlarmsAllowed = true,
     this.batteryOptimizationExempt = true,
+    this.oemManufacturer = '',
+    this.oemGuidance = '',
   });
 
   const HealthCheckStatus.healthy() : this();
@@ -47,6 +49,8 @@ class HealthCheckStatus {
   final bool notificationsGranted;
   final bool exactAlarmsAllowed;
   final bool batteryOptimizationExempt;
+  final String oemManufacturer;
+  final String oemGuidance;
 
   /// Ordered list of missing OS readiness gates.
   List<HealthCheckIssue> get issues => [
@@ -62,7 +66,9 @@ class HealthCheckStatus {
     return other is HealthCheckStatus &&
         other.notificationsGranted == notificationsGranted &&
         other.exactAlarmsAllowed == exactAlarmsAllowed &&
-        other.batteryOptimizationExempt == batteryOptimizationExempt;
+        other.batteryOptimizationExempt == batteryOptimizationExempt &&
+        other.oemManufacturer == oemManufacturer &&
+        other.oemGuidance == oemGuidance;
   }
 
   @override
@@ -70,6 +76,8 @@ class HealthCheckStatus {
     notificationsGranted,
     exactAlarmsAllowed,
     batteryOptimizationExempt,
+    oemManufacturer,
+    oemGuidance,
   );
 }
 

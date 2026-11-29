@@ -164,6 +164,23 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
         }
     }
 
+    fun listRecoverableReminders(): List<NativeReminderRow> {
+        val result = mutableListOf<NativeReminderRow>()
+        db.rawQuery(
+            "SELECT * FROM reminders WHERE state IN (?, ?, ?) ORDER BY scheduled_at ASC",
+            arrayOf(
+                TooDooStorageKeys.STATE_SCHEDULED,
+                TooDooStorageKeys.STATE_DUE,
+                TooDooStorageKeys.STATE_SNOOZED,
+            ),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(readReminder(cursor))
+            }
+        }
+        return result
+    }
+
     fun loadScheduleRule(reminderId: String): NativeScheduleRuleRow? {
         db.rawQuery(
             "SELECT * FROM schedule_rules WHERE reminder_id = ? LIMIT 1",

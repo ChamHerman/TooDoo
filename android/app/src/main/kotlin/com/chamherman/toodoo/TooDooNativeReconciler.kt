@@ -1,6 +1,7 @@
 package com.chamherman.toodoo
 
 import android.content.Context
+import android.content.Intent
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
@@ -753,6 +754,52 @@ object TooDooNativeReconciler {
             }
         }
         return plan.postPayload
+    }
+
+    fun reconcileAllAfterSystemEvent(
+        context: Context,
+        store: TooDooNativeStore,
+        action: String,
+        nowMillis: Long = TooDooClockProvider.nowMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ) {
+        val isColdBootOrUpgrade =
+            action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED
+        val prefs = store.loadPreferences()
+        val recoverable = store.listRecoverableReminders()
+
+        if (isColdBootOrUpgrade) {
+            store.runInTransaction {
+                recoverable.forEach { row ->
+                    if (row.state == TooDooStorageKeys.STATE_DUE && row.alarmRinging) {
+                        store.upsertReminder(row.copy(alarmRinging = false))
+                    }
+                }
+            }
+        }
+
+        recoverable.forEach { row ->
+            val startGen = TooDooStickyGuard.generationFor(context, row.id)
+            val posted = reconcileScheduledTrigger(
+                context = context,
+                store = store,
+                reminderId = row.id,
+                nowMillis = nowMillis,
+                zoneId = zoneId,
+            )
+            if (posted != null) {
+                TooDooStickyGuard.dispatchDueAlert(context, startGen, posted)
+            } else if (isColdBootOrUpgrade) {
+                val latest = store.loadReminder(row.id)
+                if (latest != null && latest.state == TooDooStorageKeys.STATE_DUE && latest.sticky) {
+                    TooDooStickyGuard.postIfNotCancelled(
+                        context = context,
+                        expectedGeneration = TooDooStickyGuard.generationFor(context, latest.id),
+                        payload = buildNotificationPayload(latest, prefs, silent = true),
+                    )
+                }
+            }
+        }
     }
 
     fun buildNotificationPayload(

@@ -21,7 +21,7 @@ object TooDooHealthCheck {
     private const val PREFS_NAME = "toodoo_health_prefs"
     private const val KEY_ASKED_NOTIF = "asked_post_notifications"
 
-    fun getStatus(context: Context): Map<String, Boolean> {
+    fun getStatus(context: Context): Map<String, Any> {
         val notifManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -35,11 +35,15 @@ object TooDooHealthCheck {
 
         val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOptimizationExempt = powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        val oemGuidance = TooDooOemGuidance.resolve()
 
         return mapOf(
             "notificationsGranted" to notificationsGranted,
             "exactAlarmsAllowed" to exactAlarmsAllowed,
             "batteryOptimizationExempt" to batteryOptimizationExempt,
+            "oemManufacturer" to oemGuidance.family,
+            "oemDisplayName" to oemGuidance.displayName,
+            "oemGuidance" to oemGuidance.instruction,
         )
     }
 
@@ -66,6 +70,18 @@ object TooDooHealthCheck {
             }
         }
 
+        if (issue == "batteryOptimizationEnabled") {
+            val resolvable = TooDooOemGuidance.candidateSettingsIntents(context)
+                .filter { it.resolveActivity(context.packageManager) != null }
+                .ifEmpty { listOf(buildAppDetailsIntent(context)) }
+            for (candidate in resolvable) {
+                if (tryStartIntent(activeActivity, context, candidate)) {
+                    return
+                }
+            }
+            return
+        }
+
         val primaryIntent = buildSettingIntent(context, issue)
         val targetIntent = if (primaryIntent.resolveActivity(context.packageManager) != null) {
             primaryIntent
@@ -80,12 +96,9 @@ object TooDooHealthCheck {
         return when (issue) {
             "exactAlarmsDenied" -> Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri)
             "batteryOptimizationEnabled" -> {
-                val batteryListIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                if (batteryListIntent.resolveActivity(context.packageManager) != null) {
-                    batteryListIntent
-                } else {
-                    buildAppDetailsIntent(context)
-                }
+                TooDooOemGuidance.candidateSettingsIntents(context)
+                    .firstOrNull { it.resolveActivity(context.packageManager) != null }
+                    ?: buildAppDetailsIntent(context)
             }
             else -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                 putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -99,17 +112,24 @@ object TooDooHealthCheck {
             Uri.parse("package:${context.packageName}"),
         )
 
-    private fun launchSafely(activity: Activity?, context: Context, intent: Intent) {
-        try {
+    private fun tryStartIntent(activity: Activity?, context: Context, intent: Intent): Boolean {
+        return try {
             if (activity != null) {
                 activity.startActivity(intent)
             } else {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
             }
+            true
         } catch (_: ActivityNotFoundException) {
-            launchAppDetailsFallback(activity, context)
+            false
         } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun launchSafely(activity: Activity?, context: Context, intent: Intent) {
+        if (!tryStartIntent(activity, context, intent)) {
             launchAppDetailsFallback(activity, context)
         }
     }

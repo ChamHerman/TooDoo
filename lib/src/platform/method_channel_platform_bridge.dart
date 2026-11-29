@@ -109,6 +109,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       exactAlarmsAllowed: (result['exactAlarmsAllowed'] as bool?) ?? true,
       batteryOptimizationExempt:
           (result['batteryOptimizationExempt'] as bool?) ?? true,
+      oemManufacturer: (result['oemManufacturer'] as String?) ?? '',
+      oemGuidance: (result['oemGuidance'] as String?) ?? '',
     );
   }
 

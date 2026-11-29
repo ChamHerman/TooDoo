@@ -34,15 +34,21 @@ class TooDooPlatformChannelHandler(
             handleMethodCall(call, result)
         }
         platformChannel = channel
-        TooDooNativeSyncBus.setListener {
+        TooDooNativeSyncBus.setDatabaseListener {
             if (dartChannelReady) {
                 platformChannel?.invokeMethod("onDatabaseUpdated", null)
+            }
+        }
+        TooDooNativeSyncBus.setHealthCheckListener {
+            if (dartChannelReady) {
+                platformChannel?.invokeMethod("onHealthCheckChanged", null)
             }
         }
     }
 
     fun detachChannel() {
-        TooDooNativeSyncBus.setListener(null)
+        TooDooNativeSyncBus.setDatabaseListener(null)
+        TooDooNativeSyncBus.setHealthCheckListener(null)
         platformChannel?.setMethodCallHandler(null)
         platformChannel = null
         dartChannelReady = false
