@@ -41,8 +41,7 @@ object TooDooHealthCheck {
             "notificationsGranted" to notificationsGranted,
             "exactAlarmsAllowed" to exactAlarmsAllowed,
             "batteryOptimizationExempt" to batteryOptimizationExempt,
-            "oemManufacturer" to oemGuidance.family,
-            "oemDisplayName" to oemGuidance.displayName,
+            "oemManufacturer" to oemGuidance.manufacturerKey,
             "oemGuidance" to oemGuidance.instruction,
         )
     }
@@ -70,39 +69,40 @@ object TooDooHealthCheck {
             }
         }
 
-        if (issue == "batteryOptimizationEnabled") {
-            val resolvable = TooDooOemGuidance.candidateSettingsIntents(context)
-                .filter { it.resolveActivity(context.packageManager) != null }
-                .ifEmpty { listOf(buildAppDetailsIntent(context)) }
-            for (candidate in resolvable) {
-                if (tryStartIntent(activeActivity, context, candidate)) {
-                    return
-                }
-            }
-            return
-        }
-
-        val primaryIntent = buildSettingIntent(context, issue)
-        val targetIntent = if (primaryIntent.resolveActivity(context.packageManager) != null) {
-            primaryIntent
-        } else {
-            buildAppDetailsIntent(context)
-        }
-        launchSafely(activeActivity, context, targetIntent)
+        launchFirstResolvable(activeActivity, context, candidateIntentsForIssue(context, issue))
     }
 
-    fun buildSettingIntent(context: Context, issue: String): Intent {
-        val packageUri = Uri.parse("package:${context.packageName}")
-        return when (issue) {
-            "exactAlarmsDenied" -> Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri)
+    fun buildSettingIntent(context: Context, issue: String): Intent =
+        when (issue) {
             "batteryOptimizationEnabled" -> {
                 TooDooOemGuidance.candidateSettingsIntents(context)
-                    .firstOrNull { it.resolveActivity(context.packageManager) != null }
-                    ?: buildAppDetailsIntent(context)
+                    .firstOrNull {
+                        if (it.component != null) {
+                            it.resolveActivity(context.packageManager) != null
+                        } else {
+                            it.action != Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS ||
+                                it.resolveActivity(context.packageManager) != null
+                        }
+                    } ?: buildAppDetailsIntent(context)
             }
-            else -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-            }
+            else -> candidateIntentsForIssue(context, issue).first()
+        }
+
+    private fun candidateIntentsForIssue(context: Context, issue: String): List<Intent> {
+        val packageUri = Uri.parse("package:${context.packageName}")
+        val fallback = buildAppDetailsIntent(context)
+        return when (issue) {
+            "exactAlarmsDenied" -> listOf(
+                Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri),
+                fallback,
+            )
+            "batteryOptimizationEnabled" -> TooDooOemGuidance.candidateSettingsIntents(context)
+            else -> listOf(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                },
+                fallback,
+            )
         }
     }
 
@@ -112,39 +112,28 @@ object TooDooHealthCheck {
             Uri.parse("package:${context.packageName}"),
         )
 
-    private fun tryStartIntent(activity: Activity?, context: Context, intent: Intent): Boolean {
-        return try {
-            if (activity != null) {
-                activity.startActivity(intent)
-            } else {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
+    private fun launchFirstResolvable(
+        activity: Activity?,
+        context: Context,
+        candidates: List<Intent>,
+    ) {
+        val eligible = candidates.filter {
+            it.component == null || it.resolveActivity(context.packageManager) != null
+        }.ifEmpty { listOf(buildAppDetailsIntent(context)) }
+        for (intent in eligible) {
+            val targetIntent = Intent(intent)
+            try {
+                if (activity != null) {
+                    activity.startActivity(targetIntent)
+                } else {
+                    targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(targetIntent)
+                }
+                return
+            } catch (_: ActivityNotFoundException) {
+            } catch (_: SecurityException) {
+            } catch (_: RuntimeException) {
             }
-            true
-        } catch (_: ActivityNotFoundException) {
-            false
-        } catch (_: SecurityException) {
-            false
-        }
-    }
-
-    private fun launchSafely(activity: Activity?, context: Context, intent: Intent) {
-        if (!tryStartIntent(activity, context, intent)) {
-            launchAppDetailsFallback(activity, context)
-        }
-    }
-
-    private fun launchAppDetailsFallback(activity: Activity?, context: Context) {
-        val fallback = buildAppDetailsIntent(context)
-        try {
-            if (activity != null) {
-                activity.startActivity(fallback)
-            } else {
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(fallback)
-            }
-        } catch (_: RuntimeException) {
-            // No Settings handler available in host environment.
         }
     }
 }

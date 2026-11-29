@@ -21,6 +21,7 @@ object TooDooNativeReconciler {
         reminderId: String,
         nowMillis: Long = TooDooClockProvider.nowMillis(),
         zoneId: ZoneId = ZoneId.systemDefault(),
+        allowForegroundAlarm: Boolean = true,
     ): NotificationPayload? {
         val plan = store.runInTransaction {
             val rawReminder = store.loadReminder(reminderId)
@@ -40,12 +41,20 @@ object TooDooNativeReconciler {
                 TooDooStorageKeys.STATE_DUE ->
                     reconcileAlreadyDue(store, reminder, prefs, quietHours, nowMillis, zoneId)
                 TooDooStorageKeys.STATE_SNOOZED ->
-                    reconcileSnoozed(store, reminder, prefs, quietHours, nowMillis, zoneId)
+                    reconcileSnoozed(store, reminder, prefs, quietHours, nowMillis, zoneId, allowForegroundAlarm)
                 TooDooStorageKeys.STATE_SCHEDULED -> {
                     if (reminder.scheduledAtMillis > nowMillis) {
                         ReconcilePlan(nextTriggerReminder = reminder, prefs = prefs)
                     } else {
-                        triggerScheduledOrSnoozed(store, reminder, prefs, quietHours, nowMillis, zoneId)
+                        triggerScheduledOrSnoozed(
+                            store = store,
+                            reminder = reminder,
+                            prefs = prefs,
+                            quietHours = quietHours,
+                            nowMillis = nowMillis,
+                            zoneId = zoneId,
+                            allowForegroundAlarm = allowForegroundAlarm,
+                        )
                     }
                 }
                 else -> ReconcilePlan()
@@ -98,6 +107,7 @@ object TooDooNativeReconciler {
         quietHours: NativeQuietHoursConfig,
         nowMillis: Long,
         zoneId: ZoneId,
+        allowForegroundAlarm: Boolean,
     ): ReconcilePlan {
         val snoozeElapsed =
             reminder.snoozedUntilMillis != null && reminder.snoozedUntilMillis <= nowMillis
@@ -115,7 +125,15 @@ object TooDooNativeReconciler {
                 prefs = prefs,
             )
         }
-        return triggerScheduledOrSnoozed(store, current, prefs, quietHours, nowMillis, zoneId)
+        return triggerScheduledOrSnoozed(
+            store = store,
+            reminder = current,
+            prefs = prefs,
+            quietHours = quietHours,
+            nowMillis = nowMillis,
+            zoneId = zoneId,
+            allowForegroundAlarm = allowForegroundAlarm,
+        )
     }
 
     private fun triggerScheduledOrSnoozed(
@@ -125,6 +143,7 @@ object TooDooNativeReconciler {
         quietHours: NativeQuietHoursConfig,
         nowMillis: Long,
         zoneId: ZoneId,
+        allowForegroundAlarm: Boolean,
     ): ReconcilePlan {
         val inQuiet = quietHours.isActiveAt(nowMillis, zoneId)
         if (inQuiet && reminder.alertMode == TooDooStorageKeys.ALERT_NORMAL) {
@@ -141,6 +160,10 @@ object TooDooNativeReconciler {
             inQuiet &&
                 reminder.alertMode == TooDooStorageKeys.ALERT_ALARM &&
                 quietHours.alarmBehavior == TooDooStorageKeys.QUIET_ALARM_DOWNGRADE
+        val alarmShouldRing =
+            allowForegroundAlarm &&
+                reminder.alertMode == TooDooStorageKeys.ALERT_ALARM &&
+                !alarmDowngraded
         val initialNextNag = computeInitialNextNagAt(reminder, quietHours, inQuiet, nowMillis, zoneId)
 
         val rule = store.loadScheduleRule(reminder.id)
@@ -154,7 +177,7 @@ object TooDooNativeReconciler {
                 rule = rule,
                 prefs = prefs,
                 silent = silentDelivery,
-                alarmRinging = reminder.alertMode == TooDooStorageKeys.ALERT_ALARM && !alarmDowngraded,
+                alarmRinging = alarmShouldRing,
                 nextNagAtMillis = initialNextNag,
                 nowMillis = nowMillis,
                 zoneId = zoneId,
@@ -167,7 +190,7 @@ object TooDooNativeReconciler {
             missedCount = if (reminder.missedCount > 0) reminder.missedCount else 1,
             nagsSentCount = 0,
             nextNagAtMillis = initialNextNag,
-            alarmRinging = reminder.alertMode == TooDooStorageKeys.ALERT_ALARM && !alarmDowngraded,
+            alarmRinging = alarmShouldRing,
             updatedAtMillis = nowMillis,
         )
         return commitDueOutcome(store, fired, rule = null, prefs = prefs, silent = silentDelivery, nowMillis = nowMillis)
@@ -765,37 +788,39 @@ object TooDooNativeReconciler {
     ) {
         val isColdBootOrUpgrade =
             action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED
-        val prefs = store.loadPreferences()
-        val recoverable = store.listRecoverableReminders()
-
-        if (isColdBootOrUpgrade) {
-            store.runInTransaction {
-                recoverable.forEach { row ->
-                    if (row.state == TooDooStorageKeys.STATE_DUE && row.alarmRinging) {
-                        store.upsertReminder(row.copy(alarmRinging = false))
-                    }
-                }
+        val (prefs, recoverableIds) = store.runInTransaction {
+            if (isColdBootOrUpgrade) {
+                store.clearStaleAlarmRinging(nowMillis)
             }
+            store.loadPreferences() to store.listRecoverableReminders().map { it.id }
         }
 
-        recoverable.forEach { row ->
-            val startGen = TooDooStickyGuard.generationFor(context, row.id)
+        recoverableIds.forEach { reminderId ->
+            val startGen = TooDooStickyGuard.generationFor(context, reminderId)
             val posted = reconcileScheduledTrigger(
                 context = context,
                 store = store,
-                reminderId = row.id,
+                reminderId = reminderId,
                 nowMillis = nowMillis,
                 zoneId = zoneId,
+                // Android 12–16 blocks mediaPlayback FGS starts from BOOT_COMPLETED / system broadcasts.
+                allowForegroundAlarm = false,
             )
             if (posted != null) {
-                TooDooStickyGuard.dispatchDueAlert(context, startGen, posted)
+                TooDooStickyGuard.postIfNotCancelled(
+                    context = context,
+                    expectedGeneration = startGen,
+                    payload = posted,
+                    allowForegroundAlarm = false,
+                )
             } else if (isColdBootOrUpgrade) {
-                val latest = store.loadReminder(row.id)
+                val latest = store.loadReminder(reminderId)
                 if (latest != null && latest.state == TooDooStorageKeys.STATE_DUE && latest.sticky) {
                     TooDooStickyGuard.postIfNotCancelled(
                         context = context,
-                        expectedGeneration = TooDooStickyGuard.generationFor(context, latest.id),
+                        expectedGeneration = startGen,
                         payload = buildNotificationPayload(latest, prefs, silent = true),
+                        allowForegroundAlarm = false,
                     )
                 }
             }

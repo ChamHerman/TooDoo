@@ -4,8 +4,12 @@ import android.app.AlarmManager
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
@@ -275,6 +279,7 @@ class SystemRecoveryAndOemHealthTest {
             "Xiaomi" to "xiaomi",
             "OPPO" to "oppo",
             "Google" to "pixel",
+            "Fairphone" to "android",
         )
         for ((manufacturer, expectedFamily) in cases) {
             ShadowBuild.setManufacturer(manufacturer)
@@ -289,6 +294,143 @@ class SystemRecoveryAndOemHealthTest {
                 "Must never use disallowed REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
                 candidates.any { it.action == Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS },
             )
+        }
+
+        // Verify OEM Xiaomi intent resolution via PackageManager and real openSetting launch.
+        ShadowBuild.setManufacturer("Xiaomi")
+        val miuiComponent = ComponentName(
+            "com.miui.securitycenter",
+            "com.miui.permcenter.autostart.AutoStartManagementActivity",
+        )
+        val resolveInfo = ResolveInfo().apply {
+            activityInfo = ActivityInfo().apply {
+                packageName = miuiComponent.packageName
+                name = miuiComponent.className
+            }
+        }
+        val miuiIntent = Intent().setComponent(miuiComponent)
+        @Suppress("DEPRECATION")
+        shadowOf(context.packageManager).addResolveInfoForIntent(miuiIntent, resolveInfo)
+
+        TooDooHealthCheck.openSetting(null, context, "batteryOptimizationEnabled")
+        val launched = shadowOf(context.applicationContext as Application).nextStartedActivity
+        assertNotNull(launched)
+        assertEquals(miuiComponent, launched.component)
+    }
+
+    @Test
+    fun manifestReceiversElapsedBootAlarmRecurringTimezoneAndInexactFallbackWorkCleanly() {
+        val pm = context.packageManager
+        val actions = listOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED,
+            AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED,
+        )
+        for (act in actions) {
+            @Suppress("DEPRECATION")
+            val receivers = pm.queryBroadcastReceivers(Intent(act), 0)
+            assertTrue(
+                "Expected SystemRecoveryReceiver in manifest for $act",
+                receivers.any { it.activityInfo.name == SystemRecoveryReceiver::class.java.name },
+            )
+        }
+
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        val t0 = Instant.parse("2026-11-30T08:00:00Z").toEpochMilli()
+        TooDooClockProvider.nowMillisOverride = { t0 + 5_000L }
+        ShadowAlarmManager.setCanScheduleExactAlarms(false)
+
+        // 1. Elapsed ALERT_ALARM during BOOT_COMPLETED must NOT launch FGS, keeping Missed Sticky + Nag safe.
+        seed(
+            id = "rem-elapsed-boot-alarm",
+            title = "Elapsed Alarm At Boot",
+            state = TooDooStorageKeys.STATE_SCHEDULED,
+            alertMode = TooDooStorageKeys.ALERT_ALARM,
+            sticky = true,
+            scheduledAtMillis = t0,
+            followUpNagMinutes = 10,
+            maskLockScreen = true,
+        )
+
+        // 2. Recurring Fixed Clock wall_clock item shifted across timezone change.
+        val eveningUtc = Instant.parse("2026-11-30T18:00:00Z").toEpochMilli()
+        val endUtc = Instant.parse("2026-12-05T18:00:00Z").toEpochMilli()
+        TooDooNativeStore.openOrCreateForTesting(context).use { store ->
+            store.upsertReminder(
+                NativeReminderRow(
+                    id = "rem-rec-tz",
+                    title = "Recurring Hydration",
+                    notes = null,
+                    kind = TooDooStorageKeys.KIND_RECURRING,
+                    state = TooDooStorageKeys.STATE_SCHEDULED,
+                    alertMode = TooDooStorageKeys.ALERT_NORMAL,
+                    sticky = true,
+                    scheduledAtMillis = eveningUtc,
+                    nextOccurrenceAtMillis = eveningUtc + 60 * 60_000L,
+                    snoozedUntilMillis = null,
+                    timezoneAnchor = TooDooStorageKeys.TZ_WALL_CLOCK,
+                    utcOffsetMinutes = 0,
+                    missedCount = 0,
+                    followUpNagMinutes = null,
+                    followUpNagMaxCount = 5,
+                    nagsSentCount = 0,
+                    nextNagAtMillis = null,
+                    alarmRinging = false,
+                    deletedAtMillis = null,
+                    preDeleteState = null,
+                    createdAtMillis = t0 - 60_000L,
+                    updatedAtMillis = t0 - 60_000L,
+                ),
+                scheduleRule = NativeScheduleRuleRow(
+                    reminderId = "rem-rec-tz",
+                    intervalValue = 1,
+                    intervalUnit = "hours",
+                    anchorMode = TooDooStorageKeys.ANCHOR_FIXED_CLOCK,
+                    activeHoursStart = null,
+                    activeHoursEnd = null,
+                    weekdaysMask = null,
+                    endAtMillis = endUtc,
+                    maxOccurrences = null,
+                    issuedOccurrences = 0,
+                ),
+            )
+        }
+
+        SystemRecoveryReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+
+        val app = context.applicationContext as Application
+        assertNull("BOOT_COMPLETED must never start mediaPlayback FGS", shadowOf(app).nextStartedService)
+        TooDooNativeStore.openOrCreateForTesting(context).use { store ->
+            val alarmRow = store.loadReminder("rem-elapsed-boot-alarm")!!
+            assertEquals(TooDooStorageKeys.STATE_DUE, alarmRow.state)
+            assertFalse(alarmRow.alarmRinging)
+            assertEquals(t0 + 5_000L + 10 * 60_000L, alarmRow.nextNagAtMillis)
+        }
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        @Suppress("DEPRECATION")
+        assertTrue(shadowOf(alarmManager).scheduledAlarms.any { it.triggerAtTime == eveningUtc })
+
+        // Shift timezone to Asia/Tokyo (+9h) -> shifts recurring scheduledAt, nextOccurrenceAt, and endAtMillis by -9h.
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"))
+        SystemRecoveryReceiver().onReceive(context, Intent(Intent.ACTION_TIMEZONE_CHANGED))
+        TooDooNativeStore.openOrCreateForTesting(context).use { store ->
+            val shifted = store.loadReminder("rem-rec-tz")!!
+            val shiftedRule = store.loadScheduleRule("rem-rec-tz")!!
+            assertEquals(Instant.parse("2026-11-30T09:00:00Z").toEpochMilli(), shifted.scheduledAtMillis)
+            assertEquals(Instant.parse("2026-11-30T10:00:00Z").toEpochMilli(), shifted.nextOccurrenceAtMillis)
+            assertEquals(Instant.parse("2026-12-05T09:00:00Z").toEpochMilli(), shiftedRule.endAtMillis)
+        }
+
+        // Elapsed recurring slots across MY_PACKAGE_REPLACED coalesce into Missed x2 and arm next future slot.
+        TooDooClockProvider.nowMillisOverride = { Instant.parse("2026-11-30T10:05:00Z").toEpochMilli() }
+        SystemRecoveryReceiver().onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
+        TooDooNativeStore.openOrCreateForTesting(context).use { store ->
+            val coalesced = store.loadReminder("rem-rec-tz")!!
+            assertEquals(TooDooStorageKeys.STATE_DUE, coalesced.state)
+            assertEquals(2, coalesced.missedCount)
+            assertEquals(Instant.parse("2026-11-30T11:00:00Z").toEpochMilli(), coalesced.nextOccurrenceAtMillis)
         }
     }
 }

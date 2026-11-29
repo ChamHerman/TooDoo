@@ -119,7 +119,12 @@ class AlarmTriggerReceiver : BroadcastReceiver() {
                 fallbackPayload
             }
             if (payloadToPost != null) {
-                TooDooStickyGuard.dispatchDueAlert(context, startGen, payloadToPost)
+                TooDooStickyGuard.postIfNotCancelled(
+                    context = context,
+                    expectedGeneration = startGen,
+                    payload = payloadToPost,
+                    allowForegroundAlarm = true,
+                )
             }
             if (store != null) {
                 TooDooNativeSyncBus.notifyDatabaseChanged()

@@ -113,24 +113,15 @@ object TooDooStickyGuard {
         context: Context,
         expectedGeneration: Long,
         payload: NotificationPayload,
+        allowForegroundAlarm: Boolean = false,
     ): Boolean {
         if (generationFor(context, payload.reminderId) != expectedGeneration) {
             return false
         }
-        TooDooNotificationHelper.postNotification(context, payload)
-        return true
-    }
-
-    @Synchronized
-    fun dispatchDueAlert(
-        context: Context,
-        expectedGeneration: Long,
-        payload: NotificationPayload,
-    ): Boolean {
-        if (generationFor(context, payload.reminderId) != expectedGeneration) {
-            return false
-        }
-        if (payload.alertMode == TooDooStorageKeys.ALERT_ALARM && !payload.silent) {
+        if (allowForegroundAlarm &&
+            payload.alertMode == TooDooStorageKeys.ALERT_ALARM &&
+            !payload.silent
+        ) {
             TooDooAlarmPlaybackService.startAlarm(context, payload)
         } else {
             TooDooNotificationHelper.postNotification(context, payload)

@@ -181,6 +181,19 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
         return result
     }
 
+    fun clearStaleAlarmRinging(nowMillis: Long) {
+        val values = ContentValues().apply {
+            put("alarm_ringing", 0)
+            put("updated_at", nowMillis)
+        }
+        db.update(
+            "reminders",
+            values,
+            "state = ? AND alarm_ringing = 1",
+            arrayOf(TooDooStorageKeys.STATE_DUE),
+        )
+    }
+
     fun loadScheduleRule(reminderId: String): NativeScheduleRuleRow? {
         db.rawQuery(
             "SELECT * FROM schedule_rules WHERE reminder_id = ? LIMIT 1",

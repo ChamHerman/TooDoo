@@ -9,12 +9,11 @@ import android.provider.Settings
 
 /** Manufacturer-specific background restriction & autostart metadata (Play-safe Settings intents). */
 data class OemGuidance(
-    val family: String,
-    val displayName: String,
+    val manufacturerKey: String,
     val instruction: String,
 )
 
-/** Resolves Samsung, Xiaomi, Oppo, and Pixel power guidance and Play-safe deep-link intents. */
+/** Resolves Samsung, Xiaomi, Oppo, Pixel, and stock Android power guidance and Play-safe deep-link intents. */
 object TooDooOemGuidance {
     fun resolve(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
@@ -23,24 +22,24 @@ object TooDooOemGuidance {
         val signature = "${manufacturer.trim()} ${brand.trim()}".lowercase()
         return when {
             "samsung" in signature -> OemGuidance(
-                family = "samsung",
-                displayName = "Samsung",
+                manufacturerKey = "samsung",
                 instruction = "Samsung One UI: Open Battery settings and set TooDoo to Unrestricted, and exclude it from Sleeping apps.",
             )
             "xiaomi" in signature || "redmi" in signature || "poco" in signature -> OemGuidance(
-                family = "xiaomi",
-                displayName = "Xiaomi",
+                manufacturerKey = "xiaomi",
                 instruction = "Xiaomi MIUI/HyperOS: Enable Autostart and set Battery saver to No restrictions in App info.",
             )
             "oppo" in signature || "realme" in signature || "oneplus" in signature -> OemGuidance(
-                family = "oppo",
-                displayName = "Oppo",
+                manufacturerKey = "oppo",
                 instruction = "Oppo ColorOS: Enable Allow background activity and Auto-launch under App battery management.",
             )
-            else -> OemGuidance(
-                family = "pixel",
-                displayName = "Pixel",
+            "google" in signature -> OemGuidance(
+                manufacturerKey = "pixel",
                 instruction = "Pixel / Android: Set TooDoo App battery usage to Unrestricted for reliable alarms.",
+            )
+            else -> OemGuidance(
+                manufacturerKey = "android",
+                instruction = "Android Battery Settings: Set TooDoo Battery usage to Unrestricted for reliable alarms.",
             )
         }
     }
@@ -55,7 +54,7 @@ object TooDooOemGuidance {
         brand: String = Build.BRAND.orEmpty(),
     ): List<Intent> {
         val guidance = resolve(manufacturer, brand)
-        val vendorIntents = when (guidance.family) {
+        val vendorIntents = when (guidance.manufacturerKey) {
             "samsung" -> listOf(
                 componentIntent(
                     "com.samsung.android.lool",
