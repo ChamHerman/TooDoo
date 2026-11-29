@@ -8,6 +8,7 @@ import '../data/reminder_repository.dart';
 import '../domain/app_preferences.dart';
 import '../domain/assistant_models.dart';
 import '../domain/byok_config.dart';
+import '../domain/hosted_proxy_config.dart';
 import '../domain/id_generator.dart';
 import '../domain/platform_contracts.dart';
 import '../domain/speech_contracts.dart';
@@ -42,6 +43,9 @@ class ReminderCoordinator extends ChangeNotifier {
     SecureStorage? secureStorage,
     SpeechBridge? speechBridge,
     AssistantHttpClient? assistantHttpClient,
+    HostedProxyConfig hostedProxyConfig = const HostedProxyConfig(),
+    PlayIntegrityAttestationProvider playIntegrityProvider =
+        const NoopPlayIntegrityAttestationProvider(),
   }) : this._internal(
          repository,
          clock,
@@ -49,6 +53,8 @@ class ReminderCoordinator extends ChangeNotifier {
          secureStorage ?? MemorySecureStorage(),
          speechBridge ?? const NoopSpeechBridge(),
          assistantHttpClient ?? const DartIoAssistantHttpClient(),
+         hostedProxyConfig,
+         playIntegrityProvider,
        );
 
   ReminderCoordinator._internal(
@@ -58,6 +64,8 @@ class ReminderCoordinator extends ChangeNotifier {
     this._secureStorage,
     this._speechBridge,
     this._assistantHttpClient,
+    this._hostedProxyConfig,
+    this._playIntegrityProvider,
   );
 
   final SqliteReminderRepository _repository;
@@ -66,6 +74,8 @@ class ReminderCoordinator extends ChangeNotifier {
   final SecureStorage _secureStorage;
   final SpeechBridge _speechBridge;
   final AssistantHttpClient _assistantHttpClient;
+  HostedProxyConfig _hostedProxyConfig;
+  final PlayIntegrityAttestationProvider _playIntegrityProvider;
   final BackupService _backupService = const BackupService();
 
   SecureStorage get secureStorage => _secureStorage;
@@ -77,6 +87,7 @@ class ReminderCoordinator extends ChangeNotifier {
   AppPreferences _preferences = const AppPreferences();
   ByokConfig _byokConfig = const ByokConfig();
   ByokCredentials _byokCredentials = const ByokCredentials();
+  ProxyQuotaStatus? _hostedQuotaStatus;
   HealthCheckStatus _healthCheckStatus = const HealthCheckStatus.healthy();
   Future<void> _operationChain = Future<void>.value();
   Set<String>? _presentedIdsRecorder;
@@ -109,6 +120,18 @@ class ReminderCoordinator extends ChangeNotifier {
 
   /// Current BYOK credentials persisted strictly via [SecureStorage].
   ByokCredentials get byokCredentials => _byokCredentials;
+
+  /// Runtime-flagged Hosted Default Proxy configuration (Phase 1 default disabled).
+  HostedProxyConfig get hostedProxyConfig => _hostedProxyConfig;
+
+  /// Latest quota status observed from Hosted Proxy responses.
+  ProxyQuotaStatus? get hostedQuotaStatus => _hostedQuotaStatus;
+
+  /// Updates the runtime [HostedProxyConfig] flag cleanly.
+  void updateHostedProxyConfig(HostedProxyConfig config) {
+    _hostedProxyConfig = config;
+    notifyListeners();
+  }
 
   /// Latest OS readiness snapshot from [PlatformBridge].
   HealthCheckStatus get healthCheckStatus => _healthCheckStatus;
@@ -633,21 +656,29 @@ class ReminderCoordinator extends ChangeNotifier {
         allReminders: allReminders,
         byokConfig: _byokConfig,
         byokCredentials: _byokCredentials,
+        hostedProxyConfig: _hostedProxyConfig,
         preferences: _preferences,
       );
     });
-    return ScopedAssistantService.runTurn(
+    final outcome = await ScopedAssistantService.runTurn(
       prompt: prompt,
       history: history,
       clarificationTurnsUsed: clarificationTurnsUsed,
       byokConfig: snapshot.byokConfig,
       byokCredentials: snapshot.byokCredentials,
+      hostedProxyConfig: snapshot.hostedProxyConfig,
+      playIntegrityProvider: _playIntegrityProvider,
       allReminders: snapshot.allReminders,
       preferences: snapshot.preferences,
       clock: _clock,
       platformBridge: _platformBridge,
       httpClient: _assistantHttpClient,
     );
+    if (outcome.quotaStatus != null) {
+      _hostedQuotaStatus = outcome.quotaStatus;
+      notifyListeners();
+    }
+    return outcome;
   }
 
   /// Executes a user-confirmed [AssistantPendingAction] atomically inside one

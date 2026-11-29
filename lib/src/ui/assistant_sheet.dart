@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../application/reminder_coordinator.dart';
 import '../domain/assistant_models.dart';
+import '../domain/hosted_proxy_config.dart';
 import '../domain/offline_quick_parser.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
@@ -90,6 +91,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   AssistantQuerySummary? _querySummary;
   AssistantClarificationPrompt? _clarification;
   AssistantReminderDraft? _manualHandoffDraft;
+  ProxyQuotaStatus? _quotaStatus;
   int _clarificationTurnsUsed = 0;
   bool _stickyManuallyToggled = false;
   String? _statusNote;
@@ -265,7 +267,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
       return;
     }
 
-    if (widget.coordinator.byokConfig.isConfigured &&
+    if ((widget.coordinator.byokConfig.isConfigured ||
+            widget.coordinator.hostedProxyConfig.enabled) &&
         _promptController.text.trim().isNotEmpty) {
       await _runAiTurn(_promptController.text);
       return;
@@ -286,7 +289,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
       return;
     }
     _stopListeningIfActive();
-    if (widget.coordinator.byokConfig.isConfigured) {
+    if (widget.coordinator.byokConfig.isConfigured ||
+        widget.coordinator.hostedProxyConfig.enabled) {
       await _runAiTurn(_promptController.text);
       return;
     }
@@ -308,7 +312,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       return;
     }
     setState(() {
-      _statusNote = 'BYOK AI refinement activates once configured in Settings; use offline shortcuts like "in 20m", "every 2h", "at 8pm", or "tomorrow".';
+      _statusNote = 'No AI backend configured. Use offline shortcuts ("in 20m", "every 2h", "at 8pm", "tomorrow"), tap + manually, or set up BYOK in Settings.';
     });
   }
 
@@ -428,6 +432,9 @@ class _AssistantSheetState extends State<AssistantSheet> {
             )
           : null;
       _statusNote = outcome.errorMessage;
+      if (outcome.quotaStatus != null) {
+        _quotaStatus = outcome.quotaStatus;
+      }
     });
   }
 
@@ -495,7 +502,9 @@ class _AssistantSheetState extends State<AssistantSheet> {
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
-    final aiConfigured = widget.coordinator.byokConfig.isConfigured;
+    final byokConfigured = widget.coordinator.byokConfig.isConfigured;
+    final proxyEnabled = widget.coordinator.hostedProxyConfig.enabled;
+    final quotaStatus = _quotaStatus ?? widget.coordinator.hostedQuotaStatus;
 
     return Container(
       key: const Key('assistant_sheet'),
@@ -525,8 +534,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 Text(
                   _speechStatus == SpeechStatus.listening
                       ? 'On-Device STT · Listening'
-                      : aiConfigured
+                      : byokConfigured
                       ? 'On-Device STT · Scoped BYOK'
+                      : proxyEnabled
+                      ? 'On-Device STT · Hosted Proxy'
                       : 'On-Device STT & Quick-Parser',
                   style: TooDooTheme.monoNumeric.copyWith(
                     fontSize: 11,
@@ -664,6 +675,44 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 ),
               ],
             ),
+            if (quotaStatus != null && !byokConfigured) ...[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Container(
+                  key: const Key('assistant_proxy_quota_badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color:
+                        (quotaStatus.isExhausted
+                                ? TooDooColors.urgencyCoral
+                                : accent)
+                            .withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color:
+                          (quotaStatus.isExhausted
+                                  ? TooDooColors.urgencyCoral
+                                  : accent)
+                              .withValues(alpha: 0.6),
+                    ),
+                  ),
+                  child: Text(
+                    quotaStatus.describeLabel(),
+                    style: TooDooTheme.monoNumeric.copyWith(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: quotaStatus.isExhausted
+                          ? TooDooColors.urgencyCoral
+                          : accent,
+                    ),
+                  ),
+                ),
+              ),
+            ],
             if (_statusNote != null) ...[
               const SizedBox(height: 10),
               Text(

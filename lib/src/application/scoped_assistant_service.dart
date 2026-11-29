@@ -5,12 +5,14 @@ import '../data/assistant_http_client.dart';
 import '../domain/app_preferences.dart';
 import '../domain/assistant_models.dart';
 import '../domain/byok_config.dart';
+import '../domain/hosted_proxy_config.dart';
 import '../domain/platform_contracts.dart';
 import '../domain/reminder.dart';
 import '../domain/scoped_assistant.dart';
 
-/// Privacy-preserving scoped LLM assistant orchestrator with bounded schema retry
-/// and 2-turn clarification capping.
+/// Privacy-preserving scoped LLM assistant orchestrator supporting direct BYOK
+/// `/chat/completions`, runtime-flagged Hosted Default Proxy with Play Integrity
+/// and quota parsing, bounded schema retry, and 2-turn clarification capping.
 abstract final class ScopedAssistantService {
   static Future<AssistantTurnOutcome> runTurn({
     required String prompt,
@@ -18,6 +20,9 @@ abstract final class ScopedAssistantService {
     required int clarificationTurnsUsed,
     required ByokConfig byokConfig,
     required ByokCredentials byokCredentials,
+    HostedProxyConfig hostedProxyConfig = const HostedProxyConfig(),
+    PlayIntegrityAttestationProvider playIntegrityProvider =
+        const NoopPlayIntegrityAttestationProvider(),
     required List<Reminder> allReminders,
     required AppPreferences preferences,
     required Clock clock,
@@ -31,12 +36,53 @@ abstract final class ScopedAssistantService {
       );
     }
 
-    if (!byokConfig.isConfigured) {
-      return const AssistantTurnOutcome(
-        errorMessage: 'Configure a BYOK AI endpoint in Settings, or use offline shortcuts like "in 20m", "every 2h", "at 8pm", or "tomorrow".',
+    if (byokConfig.isConfigured) {
+      return _runByokTurn(
+        prompt: trimmedPrompt,
+        history: history,
+        clarificationTurnsUsed: clarificationTurnsUsed,
+        byokConfig: byokConfig,
+        byokCredentials: byokCredentials,
+        allReminders: allReminders,
+        preferences: preferences,
+        clock: clock,
+        platformBridge: platformBridge,
+        httpClient: httpClient,
       );
     }
 
+    if (hostedProxyConfig.enabled) {
+      return _runHostedProxyTurn(
+        prompt: trimmedPrompt,
+        history: history,
+        clarificationTurnsUsed: clarificationTurnsUsed,
+        hostedProxyConfig: hostedProxyConfig,
+        playIntegrityProvider: playIntegrityProvider,
+        allReminders: allReminders,
+        preferences: preferences,
+        clock: clock,
+        platformBridge: platformBridge,
+        httpClient: httpClient,
+      );
+    }
+
+    return const AssistantTurnOutcome(
+      errorMessage: 'No AI backend enabled. Use offline shortcuts ("in 20m", "every 2h", "at 8pm", "tomorrow"), tap + to create manually, or configure BYOK in Settings.',
+    );
+  }
+
+  static Future<AssistantTurnOutcome> _runByokTurn({
+    required String prompt,
+    required List<AssistantHistoryMessage> history,
+    required int clarificationTurnsUsed,
+    required ByokConfig byokConfig,
+    required ByokCredentials byokCredentials,
+    required List<Reminder> allReminders,
+    required AppPreferences preferences,
+    required Clock clock,
+    required PlatformBridge platformBridge,
+    required AssistantHttpClient httpClient,
+  }) async {
     final urlAssessment = EndpointUrlPolicy.evaluate(byokConfig.baseUrl);
     if (!urlAssessment.allowed) {
       return AssistantTurnOutcome(
@@ -71,7 +117,7 @@ abstract final class ScopedAssistantService {
     final now = clock.now();
     final counts = _computeAggregateCounts(allReminders);
     final userContent = ScopedAssistantPrompt.encodeScopedUserMessage(
-      prompt: trimmedPrompt,
+      prompt: prompt,
       history: history,
       now: now,
       timezone: clock.timeZoneId,
@@ -102,7 +148,7 @@ abstract final class ScopedAssistantService {
         );
         parsed = ScopedLlmResponseParser.parse(
           rawContent: lastRawContent,
-          sourcePrompt: trimmedPrompt,
+          sourcePrompt: prompt,
           now: now,
           defaults: preferences,
         );
@@ -123,7 +169,7 @@ abstract final class ScopedAssistantService {
         );
         parsed = ScopedLlmResponseParser.parse(
           rawContent: secondRaw,
-          sourcePrompt: trimmedPrompt,
+          sourcePrompt: prompt,
           now: now,
           defaults: preferences,
         );
@@ -131,7 +177,7 @@ abstract final class ScopedAssistantService {
 
       return _resolveLocally(
         parsed: parsed,
-        prompt: trimmedPrompt,
+        prompt: prompt,
         clarificationTurnsUsed: clarificationTurnsUsed,
         allReminders: allReminders,
         preferences: preferences,
@@ -141,11 +187,7 @@ abstract final class ScopedAssistantService {
     } on FormatException {
       return AssistantTurnOutcome(
         manualHandoffRequired: true,
-        manualHandoffDraft: _buildFallbackDraft(
-          trimmedPrompt,
-          preferences,
-          now,
-        ),
+        manualHandoffDraft: _buildFallbackDraft(prompt, preferences, now),
         usedSchemaRetry: true,
         errorMessage: 'Assistant returned unexpected formatting twice. Finish manually in Sheet or adjust your prompt.',
       );
@@ -163,6 +205,253 @@ abstract final class ScopedAssistantService {
     }
   }
 
+  static Future<AssistantTurnOutcome> _runHostedProxyTurn({
+    required String prompt,
+    required List<AssistantHistoryMessage> history,
+    required int clarificationTurnsUsed,
+    required HostedProxyConfig hostedProxyConfig,
+    required PlayIntegrityAttestationProvider playIntegrityProvider,
+    required List<Reminder> allReminders,
+    required AppPreferences preferences,
+    required Clock clock,
+    required PlatformBridge platformBridge,
+    required AssistantHttpClient httpClient,
+  }) async {
+    final endpoint = hostedProxyConfig.endpointUrl.trim();
+    final installToken = hostedProxyConfig.installToken.trim();
+    final urlAssessment = EndpointUrlPolicy.evaluate(endpoint);
+    if (!urlAssessment.allowed) {
+      return AssistantTurnOutcome(
+        errorMessage: urlAssessment.reason ?? 'Hosted proxy URL is disallowed.',
+      );
+    }
+    if (installToken.isEmpty ||
+        ByokCredentials.containsControlChars(installToken)) {
+      return const AssistantTurnOutcome(
+        errorMessage: 'Hosted AI unavailable cleanly; use offline shortcuts ("in 20m"), + manual entry, or BYOK in Settings.',
+      );
+    }
+    try {
+      if (!await platformBridge.isEndpointUrlAllowed(endpoint)) {
+        return const AssistantTurnOutcome(
+          errorMessage: 'Native Android URL policy blocked the hosted proxy.',
+        );
+      }
+    } on Object {
+      return const AssistantTurnOutcome(
+        errorMessage: 'Could not verify hosted proxy URL policy. Use offline shortcuts or BYOK in Settings.',
+      );
+    }
+
+    final now = clock.now();
+    final counts = _computeAggregateCounts(allReminders);
+    final payloadBody = ScopedAssistantPrompt.buildScopedPayloadMap(
+      prompt: prompt,
+      history: history,
+      now: now,
+      timezone: clock.timeZoneId,
+      dueCount: counts.due,
+      scheduledCount: counts.scheduled,
+      recurringCount: counts.recurring,
+      installToken: installToken,
+    );
+    final payloadHash = computeProxyRequestDigest(jsonEncode(payloadBody));
+    final attestationToken = await playIntegrityProvider.fetchAttestationToken(
+      requestHash: payloadHash,
+    );
+    final headers = <String, String>{
+      'Accept': 'application/json',
+      if (attestationToken != null &&
+          attestationToken.trim().isNotEmpty &&
+          !ByokCredentials.containsControlChars(attestationToken))
+        'X-Play-Integrity-Token': attestationToken.trim(),
+    };
+
+    ProxyQuotaStatus? latestQuota;
+    final tokenCredentialsForSanitization = ByokCredentials(
+      apiKey: installToken,
+      customHeaders: attestationToken == null
+          ? const {}
+          : {'x-play-integrity-token': attestationToken},
+    );
+
+    try {
+      var usedRetry = false;
+      ParsedLlmIntent parsed;
+      try {
+        final first = await _dispatchHostedProxyCall(
+          httpClient: httpClient,
+          uri: Uri.parse(endpoint),
+          headers: headers,
+          body: payloadBody,
+          prompt: prompt,
+          now: now,
+          preferences: preferences,
+        );
+        latestQuota = first.quota;
+        if (first.quotaExhaustedMessage != null) {
+          return AssistantTurnOutcome(
+            quotaStatus: first.quota,
+            errorMessage: first.quotaExhaustedMessage,
+          );
+        }
+        parsed = first.parsed!;
+      } on FormatException {
+        usedRetry = true;
+        final retryPayload = <String, Object?>{
+          ...payloadBody,
+          'conversation_history': [
+            ...(payloadBody['conversation_history']! as List<Object?>),
+            {'role': 'user', 'content': ScopedAssistantPrompt.schemaRetryHint},
+          ],
+        };
+        final second = await _dispatchHostedProxyCall(
+          httpClient: httpClient,
+          uri: Uri.parse(endpoint),
+          headers: headers,
+          body: retryPayload,
+          prompt: prompt,
+          now: now,
+          preferences: preferences,
+        );
+        latestQuota = second.quota;
+        if (second.quotaExhaustedMessage != null) {
+          return AssistantTurnOutcome(
+            quotaStatus: second.quota,
+            errorMessage: second.quotaExhaustedMessage,
+            usedSchemaRetry: true,
+          );
+        }
+        parsed = second.parsed!;
+      }
+
+      return _resolveLocally(
+        parsed: parsed,
+        prompt: prompt,
+        clarificationTurnsUsed: clarificationTurnsUsed,
+        allReminders: allReminders,
+        preferences: preferences,
+        now: now,
+        usedRetry: usedRetry,
+        quotaStatus: latestQuota,
+      );
+    } on FormatException {
+      return AssistantTurnOutcome(
+        manualHandoffRequired: true,
+        manualHandoffDraft: _buildFallbackDraft(prompt, preferences, now),
+        usedSchemaRetry: true,
+        quotaStatus: latestQuota,
+        errorMessage: 'Hosted Assistant returned unexpected formatting twice. Finish manually in Sheet or configure BYOK in Settings.',
+      );
+    } on TimeoutException {
+      return AssistantTurnOutcome(
+        quotaStatus: latestQuota,
+        errorMessage: 'Hosted Assistant timed out. Use offline shortcuts ("in 20m"), manual + entry, or BYOK in Settings.',
+      );
+    } on Object catch (err) {
+      return AssistantTurnOutcome(
+        quotaStatus: latestQuota,
+        errorMessage: sanitizeSecretText(
+          'Hosted Assistant failed ($err). Use offline shortcuts or configure BYOK in Settings.',
+          credentials: tokenCredentialsForSanitization,
+        ),
+      );
+    }
+  }
+
+  static Future<
+    ({
+      ParsedLlmIntent? parsed,
+      ProxyQuotaStatus quota,
+      String? quotaExhaustedMessage,
+    })
+  >
+  _dispatchHostedProxyCall({
+    required AssistantHttpClient httpClient,
+    required Uri uri,
+    required Map<String, String> headers,
+    required Map<String, Object?> body,
+    required String prompt,
+    required DateTime now,
+    required AppPreferences preferences,
+  }) async {
+    final response = await httpClient.postJson(
+      uri: uri,
+      headers: headers,
+      body: body,
+    );
+    Map<String, dynamic>? decodedMap;
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) {
+        decodedMap = decoded;
+      }
+    } on FormatException {
+      decodedMap = null;
+    }
+
+    final quota = ProxyQuotaStatus.fromHttpResponse(
+      statusCode: response.statusCode,
+      headers: response.headers,
+      decodedBody: decodedMap,
+    );
+
+    if (response.statusCode == 429 ||
+        (response.statusCode >= 200 &&
+            response.statusCode < 300 &&
+            quota.isExhausted &&
+            decodedMap?['intent'] == null &&
+            decodedMap?['choices'] == null)) {
+      return (
+        parsed: null,
+        quota: quota,
+        quotaExhaustedMessage: 'Hosted free quota exhausted. Use offline Quick-Parser shortcuts ("in 20m", "every 2h"), manual + entry, or configure BYOK in Settings.',
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw StateError('HTTP ${response.statusCode}');
+    }
+    if (decodedMap == null) {
+      throw const FormatException('Invalid proxy JSON body');
+    }
+
+    final rawContent = _extractProxyIntentJson(decodedMap);
+    final parsed = ScopedLlmResponseParser.parse(
+      rawContent: rawContent,
+      sourcePrompt: prompt,
+      now: now,
+      defaults: preferences,
+    );
+    return (parsed: parsed, quota: quota, quotaExhaustedMessage: null);
+  }
+
+  static String _extractProxyIntentJson(Map<String, dynamic> decodedMap) {
+    final intent = decodedMap['intent'];
+    if (intent is Map<String, dynamic>) {
+      return jsonEncode(intent);
+    }
+    if (intent is String && intent.trim().isNotEmpty) {
+      return intent;
+    }
+    if (decodedMap.containsKey('action')) {
+      return jsonEncode(decodedMap);
+    }
+    final choices = decodedMap['choices'];
+    if (choices is List && choices.isNotEmpty) {
+      final first = choices.first;
+      if (first is Map<String, dynamic>) {
+        final msg = first['message'];
+        if (msg is Map<String, dynamic>) {
+          final content = msg['content'];
+          if (content is String && content.trim().isNotEmpty) {
+            return content;
+          }
+        }
+      }
+    }
+    throw const FormatException('Missing intent or choices in proxy response');
+  }
+
   static AssistantTurnOutcome _resolveLocally({
     required ParsedLlmIntent parsed,
     required String prompt,
@@ -171,6 +460,7 @@ abstract final class ScopedAssistantService {
     required AppPreferences preferences,
     required DateTime now,
     required bool usedRetry,
+    ProxyQuotaStatus? quotaStatus,
   }) {
     switch (parsed.type) {
       case AssistantIntentType.createReminder:
@@ -179,6 +469,7 @@ abstract final class ScopedAssistantService {
             parsed.createDraft!,
           ),
           usedSchemaRetry: usedRetry,
+          quotaStatus: quotaStatus,
         );
       case AssistantIntentType.askClarification:
         if (clarificationTurnsUsed >=
@@ -187,6 +478,7 @@ abstract final class ScopedAssistantService {
             manualHandoffRequired: true,
             manualHandoffDraft: _buildFallbackDraft(prompt, preferences, now),
             usedSchemaRetry: usedRetry,
+            quotaStatus: quotaStatus,
             errorMessage:
                 'Clarification limit reached (${ScopedAssistantPrompt.maxClarificationTurns} turns). Tap "Edit in Sheet" to complete manually.',
           );
@@ -194,6 +486,7 @@ abstract final class ScopedAssistantService {
         return AssistantTurnOutcome(
           clarification: parsed.clarification,
           usedSchemaRetry: usedRetry,
+          quotaStatus: quotaStatus,
         );
       case AssistantIntentType.queryReminders:
         final filter = parsed.filter ?? const LocalReminderFilter();
@@ -211,6 +504,7 @@ abstract final class ScopedAssistantService {
             summaryLabel: summaryLabel,
           ),
           usedSchemaRetry: usedRetry,
+          quotaStatus: quotaStatus,
         );
       case AssistantIntentType.updateReminder:
       case AssistantIntentType.snoozeReminder:
@@ -226,6 +520,7 @@ abstract final class ScopedAssistantService {
         if (matches.isEmpty) {
           return AssistantTurnOutcome(
             usedSchemaRetry: usedRetry,
+            quotaStatus: quotaStatus,
             errorMessage: 'No active Scheduled, Due, or Snoozed Reminders matched that command. Nothing was changed.',
           );
         }
@@ -244,6 +539,7 @@ abstract final class ScopedAssistantService {
             sourcePrompt: prompt,
           ),
           usedSchemaRetry: usedRetry,
+          quotaStatus: quotaStatus,
         );
     }
   }

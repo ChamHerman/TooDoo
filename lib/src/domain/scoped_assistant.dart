@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'app_preferences.dart';
 import 'assistant_models.dart';
+import 'hosted_proxy_config.dart';
 import 'reminder.dart';
 import 'schedule_rule.dart';
 
@@ -45,9 +46,10 @@ abstract final class ScopedAssistantPrompt {
   static const String schemaRetryHint =
       'Invalid JSON or missing action fields. Reply with one raw JSON object only matching the allowed schema.';
 
-  /// Encodes strictly `{prompt, conversation_history, context_summary, client_timestamp}`
-  /// containing aggregate counts only and zero Reminder titles, notes, or History.
-  static String encodeScopedUserMessage({
+  /// Builds the strict scoped request map containing `{prompt, conversation_history,
+  /// context_summary, client_timestamp}` (with aggregate counts only and optional
+  /// proxy `install_token`).
+  static Map<String, Object?> buildScopedPayloadMap({
     required String prompt,
     required List<AssistantHistoryMessage> history,
     required DateTime now,
@@ -55,9 +57,10 @@ abstract final class ScopedAssistantPrompt {
     required int dueCount,
     required int scheduledCount,
     required int recurringCount,
+    String? installToken,
   }) {
     final timestampIso = now.toIso8601String();
-    final payload = <String, Object?>{
+    return <String, Object?>{
       'prompt': prompt.trim(),
       'conversation_history': [
         for (final turn in history)
@@ -71,8 +74,32 @@ abstract final class ScopedAssistantPrompt {
         'recurring_count': recurringCount,
       },
       'client_timestamp': timestampIso,
+      'install_token': ?installToken,
     };
-    return jsonEncode(payload);
+  }
+
+  /// Encodes strictly `{prompt, conversation_history, context_summary, client_timestamp}`
+  /// containing aggregate counts only and zero Reminder titles, notes, or History.
+  static String encodeScopedUserMessage({
+    required String prompt,
+    required List<AssistantHistoryMessage> history,
+    required DateTime now,
+    required String timezone,
+    required int dueCount,
+    required int scheduledCount,
+    required int recurringCount,
+  }) {
+    return jsonEncode(
+      buildScopedPayloadMap(
+        prompt: prompt,
+        history: history,
+        now: now,
+        timezone: timezone,
+        dueCount: dueCount,
+        scheduledCount: scheduledCount,
+        recurringCount: recurringCount,
+      ),
+    );
   }
 }
 
@@ -359,6 +386,7 @@ class AssistantTurnOutcome {
     this.manualHandoffDraft,
     this.errorMessage,
     this.usedSchemaRetry = false,
+    this.quotaStatus,
   });
 
   final AssistantPendingAction? pendingAction;
@@ -368,6 +396,7 @@ class AssistantTurnOutcome {
   final AssistantReminderDraft? manualHandoffDraft;
   final String? errorMessage;
   final bool usedSchemaRetry;
+  final ProxyQuotaStatus? quotaStatus;
 }
 
 /// Parsed raw LLM intent before local SQLite target resolution.
