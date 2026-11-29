@@ -145,6 +145,7 @@ abstract interface class PlatformBridge {
   Future<HealthCheckStatus> getHealthCheckStatus();
   Future<void> openHealthCheckSetting(HealthCheckIssue issue);
   Future<String?> consumeLaunchReminderId();
+  Future<bool> isEndpointUrlAllowed(String url);
   void setNotificationTapHandler(
     Future<void> Function(String reminderId)? handler,
   );
@@ -190,6 +191,9 @@ class NoopPlatformBridge implements PlatformBridge {
 
   @override
   Future<String?> consumeLaunchReminderId() async => null;
+
+  @override
+  Future<bool> isEndpointUrlAllowed(String url) async => true;
 
   @override
   void setNotificationTapHandler(

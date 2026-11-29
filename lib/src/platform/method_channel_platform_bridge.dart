@@ -127,6 +127,14 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<bool> isEndpointUrlAllowed(String url) async {
+    final allowed = await _channel.invokeMethod<bool>('isEndpointUrlAllowed', {
+      'url': url,
+    });
+    return allowed ?? false;
+  }
+
+  @override
   void setNotificationTapHandler(
     Future<void> Function(String reminderId)? handler,
   ) {

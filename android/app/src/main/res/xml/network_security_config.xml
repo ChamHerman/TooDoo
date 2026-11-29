@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
+    <!-- Block arbitrary cleartext HTTP everywhere; XML domain-config supports hostnames/IPs, not CIDRs,
+         so RFC1918 private LAN http:// ranges are additionally validated by TooDooNetworkSecurity. -->
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">localhost</domain>

@@ -33,6 +33,10 @@ void main() {
           if (call.method == 'consumeLaunchReminderId') {
             return 'rem-cold-tap';
           }
+          if (call.method == 'isEndpointUrlAllowed') {
+            final url = (call.arguments as Map)['url'] as String;
+            return url.startsWith('https://');
+          }
           return null;
         });
     addTearDown(() {
@@ -99,6 +103,12 @@ void main() {
     final health = await bridge.getHealthCheckStatus();
     await bridge.openHealthCheckSetting(HealthCheckIssue.exactAlarmsDenied);
     final launchId = await bridge.consumeLaunchReminderId();
+    final httpsAllowed = await bridge.isEndpointUrlAllowed(
+      'https://api.openai.com/v1',
+    );
+    final publicHttpAllowed = await bridge.isEndpointUrlAllowed(
+      'http://api.openai.com/v1',
+    );
 
     expect(recordedCalls.map((c) => c.method), [
       'scheduleTrigger',
@@ -112,7 +122,11 @@ void main() {
       'getHealthCheckStatus',
       'openHealthCheckSetting',
       'consumeLaunchReminderId',
+      'isEndpointUrlAllowed',
+      'isEndpointUrlAllowed',
     ]);
+    expect(httpsAllowed, isTrue);
+    expect(publicHttpAllowed, isFalse);
     final scheduleArgs = Map<String, Object?>.from(
       recordedCalls[0].arguments! as Map,
     );

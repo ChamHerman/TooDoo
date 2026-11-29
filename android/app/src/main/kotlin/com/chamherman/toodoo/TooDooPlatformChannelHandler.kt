@@ -137,6 +137,10 @@ class TooDooPlatformChannelHandler(
                     queuedLaunchReminderId = null
                     result.success(id)
                 }
+                "isEndpointUrlAllowed" -> {
+                    val url = (call.argsMap()["url"] as? String).orEmpty()
+                    result.success(TooDooNetworkSecurity.isAllowedEndpointUrl(url))
+                }
                 else -> result.notImplemented()
             }
         } catch (err: IllegalArgumentException) {

@@ -113,6 +113,9 @@ class RecordingPlatformBridge implements PlatformBridge {
   Future<String?> consumeLaunchReminderId() async => null;
 
   @override
+  Future<bool> isEndpointUrlAllowed(String url) async => true;
+
+  @override
   void setNotificationTapHandler(
     Future<void> Function(String reminderId)? handler,
   ) {}
