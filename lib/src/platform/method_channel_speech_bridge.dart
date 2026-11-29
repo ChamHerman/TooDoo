@@ -23,6 +23,9 @@ class MethodChannelSpeechBridge implements SpeechBridge {
 
   @override
   Future<SpeechStatus> startListening() async {
+    if (_disposed) {
+      return SpeechStatus.idle;
+    }
     try {
       final raw = await _channel.invokeMethod<String>('startListening');
       return SpeechStatus.fromWire(raw);
@@ -35,8 +38,13 @@ class MethodChannelSpeechBridge implements SpeechBridge {
 
   @override
   Future<void> stopListening() async {
+    if (_disposed) {
+      return;
+    }
     try {
       await _channel.invokeMethod<void>('stopListening');
+    } on PlatformException {
+      // Surface channel errors through stream/status rather than uncaught futures.
     } on MissingPluginException {
       // Safe no-op in non-plugin environments.
     }
@@ -44,8 +52,27 @@ class MethodChannelSpeechBridge implements SpeechBridge {
 
   @override
   Future<void> openOfflineSpeechPackSettings() async {
+    if (_disposed) {
+      return;
+    }
     try {
       await _channel.invokeMethod<void>('openOfflineSpeechPackSettings');
+    } on PlatformException {
+      // Settings launch failure is non-fatal; user still has manual text input.
+    } on MissingPluginException {
+      // Safe no-op in non-plugin environments.
+    }
+  }
+
+  @override
+  Future<void> openAppSettings() async {
+    if (_disposed) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>('openAppSettings');
+    } on PlatformException {
+      // Settings launch failure is non-fatal; user still has manual text input.
     } on MissingPluginException {
       // Safe no-op in non-plugin environments.
     }
@@ -55,7 +82,8 @@ class MethodChannelSpeechBridge implements SpeechBridge {
     if (_disposed) {
       return;
     }
-    final args = call.arguments as Map<Object?, Object?>?;
+    final rawArgs = call.arguments;
+    final args = rawArgs is Map ? rawArgs : null;
     switch (call.method) {
       case 'onSpeechResult':
         final transcript = args?['transcript'] as String? ?? '';

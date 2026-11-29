@@ -41,6 +41,9 @@ class _AssistantSheetState extends State<AssistantSheet> {
   StreamSubscription<SpeechEvent>? _speechSubscription;
   SpeechStatus _speechStatus = SpeechStatus.idle;
   String? _speechMessage;
+  bool _micActionInFlight = false;
+  bool _acceptingSpeechTranscripts = false;
+  int _speechEventSeq = 0;
   AssistantReminderDraft? _draft;
   bool _stickyManuallyToggled = false;
   String? _statusNote;
@@ -65,14 +68,20 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   void _onSpeechEvent(SpeechEvent event) {
+    _speechEventSeq += 1;
     if (!mounted) {
       return;
     }
     setState(() {
-      _speechStatus = event.status;
+      if (event.status == SpeechStatus.listening) {
+        _acceptingSpeechTranscripts = true;
+      }
+      _speechStatus = event.status == SpeechStatus.permissionPending
+          ? SpeechStatus.idle
+          : event.status;
       _speechMessage = event.message;
       final incoming = event.transcript.trim();
-      if (incoming.isNotEmpty) {
+      if (incoming.isNotEmpty && _acceptingSpeechTranscripts) {
         _promptController.value = TextEditingValue(
           text: incoming,
           selection: TextSelection.collapsed(offset: incoming.length),
@@ -86,6 +95,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
         }
         if (event.isFinal) {
           _statusNote = null;
+          _acceptingSpeechTranscripts = false;
         }
       } else if (event.status == SpeechStatus.idle &&
           event.message != null &&
@@ -96,49 +106,74 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   Future<void> _toggleMicrophone() async {
-    if (_saving) {
+    if (_saving || _micActionInFlight) {
       return;
     }
-    final speechBridge = widget.coordinator.speechBridge;
-    if (_speechStatus == SpeechStatus.listening) {
-      await speechBridge.stopListening();
+    _micActionInFlight = true;
+    try {
+      final speechBridge = widget.coordinator.speechBridge;
+      if (_speechStatus == SpeechStatus.listening) {
+        _acceptingSpeechTranscripts = false;
+        await speechBridge.stopListening();
+        if (!mounted) {
+          return;
+        }
+        setState(() {
+          _speechStatus = SpeechStatus.idle;
+        });
+        return;
+      }
+
+      _acceptingSpeechTranscripts = true;
+      final seqBeforeStart = _speechEventSeq;
+      final status = await speechBridge.startListening();
       if (!mounted) {
         return;
       }
+      final eventArrivedDuringStart = _speechEventSeq > seqBeforeStart;
       setState(() {
-        _speechStatus = SpeechStatus.idle;
+        if (!eventArrivedDuringStart ||
+            status == SpeechStatus.offlinePackMissing ||
+            status == SpeechStatus.permissionDenied ||
+            status == SpeechStatus.error) {
+          _speechStatus = status == SpeechStatus.permissionPending
+              ? SpeechStatus.idle
+              : status;
+        }
+        if (_speechStatus == SpeechStatus.listening) {
+          _speechMessage = null;
+          _statusNote = null;
+        } else {
+          _acceptingSpeechTranscripts = false;
+        }
       });
-      return;
+    } finally {
+      _micActionInFlight = false;
     }
-
-    final status = await speechBridge.startListening();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _speechStatus = status;
-      if (status == SpeechStatus.listening) {
-        _speechMessage = null;
-        _statusNote = null;
-      }
-    });
   }
 
   void _onPromptChanged(String value) {
-    if (_speechStatus == SpeechStatus.listening) {
-      unawaited(widget.coordinator.speechBridge.stopListening());
-      _speechStatus = SpeechStatus.idle;
+    final wasListening = _speechStatus == SpeechStatus.listening;
+    if (wasListening || _acceptingSpeechTranscripts) {
+      _acceptingSpeechTranscripts = false;
+      if (wasListening) {
+        unawaited(widget.coordinator.speechBridge.stopListening());
+      }
     }
     final currentDraft = _draft;
-    if (currentDraft == null) {
-      return;
-    }
     final normalized = value.trim().replaceAll(RegExp(r'\s+'), ' ');
-    if (normalized != currentDraft.sourceTranscript) {
+    final clearDraft =
+        currentDraft != null && normalized != currentDraft.sourceTranscript;
+    if (wasListening || clearDraft) {
       setState(() {
-        _draft = null;
-        _stickyManuallyToggled = false;
-        _statusNote = null;
+        if (wasListening) {
+          _speechStatus = SpeechStatus.idle;
+        }
+        if (clearDraft) {
+          _draft = null;
+          _stickyManuallyToggled = false;
+          _statusNote = null;
+        }
       });
     }
   }
@@ -320,16 +355,31 @@ class _AssistantSheetState extends State<AssistantSheet> {
             ] else if (_speechStatus == SpeechStatus.permissionDenied ||
                 _speechStatus == SpeechStatus.error) ...[
               const SizedBox(height: 10),
-              Text(
-                _speechMessage ??
-                    (_speechStatus == SpeechStatus.permissionDenied
-                        ? 'Microphone access denied. Grant audio permission or type manually.'
-                        : 'On-device dictation unavailable. Type manually or try again.'),
-                key: const Key('assistant_speech_status_note'),
-                style: const TextStyle(
-                  fontSize: 12,
-                  color: TooDooColors.amberAccent,
-                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _speechMessage ??
+                          (_speechStatus == SpeechStatus.permissionDenied
+                              ? 'Microphone access denied. Enable it in App Settings or type manually.'
+                              : 'On-device dictation unavailable. Type manually or try again.'),
+                      key: const Key('assistant_speech_status_note'),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: TooDooColors.amberAccent,
+                      ),
+                    ),
+                  ),
+                  if (_speechStatus == SpeechStatus.permissionDenied) ...[
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      key: const Key('assistant_open_app_settings_button'),
+                      onPressed: () =>
+                          widget.coordinator.speechBridge.openAppSettings(),
+                      child: const Text('App Settings'),
+                    ),
+                  ],
+                ],
               ),
             ],
             const SizedBox(height: 10),

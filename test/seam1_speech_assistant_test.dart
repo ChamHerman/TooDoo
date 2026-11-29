@@ -18,9 +18,11 @@ class _FakeSpeechBridge implements SpeechBridge {
       StreamController<SpeechEvent>.broadcast();
 
   SpeechStatus nextStartStatus = SpeechStatus.listening;
+  Completer<SpeechStatus>? pendingStartCompleter;
   int startCalls = 0;
   int stopCalls = 0;
   int installPackCalls = 0;
+  int appSettingsCalls = 0;
 
   @override
   Stream<SpeechEvent> get events => _controller.stream;
@@ -32,6 +34,10 @@ class _FakeSpeechBridge implements SpeechBridge {
   @override
   Future<SpeechStatus> startListening() async {
     startCalls += 1;
+    final pending = pendingStartCompleter;
+    if (pending != null) {
+      return pending.future;
+    }
     _controller.add(SpeechEvent(status: nextStartStatus));
     return nextStartStatus;
   }
@@ -48,6 +54,11 @@ class _FakeSpeechBridge implements SpeechBridge {
   }
 
   @override
+  Future<void> openAppSettings() async {
+    appSettingsCalls += 1;
+  }
+
+  @override
   void dispose() {
     _controller.close();
   }
@@ -56,7 +67,7 @@ class _FakeSpeechBridge implements SpeechBridge {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('MethodChannelSpeechBridge serializes start/stop/settings and decodes incoming speech events', () async {
+  test('MethodChannelSpeechBridge serializes start/stop/settings, absorbs PlatformException on stop/settings, and decodes events', () async {
     final calls = <MethodCall>[];
     const channel = MethodChannel('com.chamherman.toodoo/speech');
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -64,6 +75,9 @@ void main() {
           calls.add(call);
           if (call.method == 'startListening') {
             return 'offline_pack_missing';
+          }
+          if (call.method == 'openAppSettings') {
+            throw PlatformException(code: 'unavailable');
           }
           return null;
         });
@@ -83,6 +97,7 @@ void main() {
     expect(status, SpeechStatus.offlinePackMissing);
     await bridge.stopListening();
     await bridge.openOfflineSpeechPackSettings();
+    await bridge.openAppSettings();
 
     await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .handlePlatformMessage(
@@ -111,6 +126,7 @@ void main() {
       'startListening',
       'stopListening',
       'openOfflineSpeechPackSettings',
+      'openAppSettings',
     ]);
     expect(
       events.any(
@@ -125,7 +141,7 @@ void main() {
   });
 
   testWidgets(
-    'Assistant mic streams live STT into editable text box, preserves user typo fix ("tar umt" -> "TAR UMT"), and guides missing offline pack',
+    'Assistant mic streams live STT, guards rapid re-taps & stale transcripts over manual edits, and exposes offline/permission guidance',
     (tester) async {
       sqfliteFfiInit();
       final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
@@ -150,7 +166,7 @@ void main() {
       await tester.tap(find.text('Mic / AI'));
       await tester.pumpAndSettle();
 
-      // 1. Missing offline pack surfaces explicit install guidance without crashing or leaving manual typing.
+      // 1. Missing offline pack surfaces explicit install guidance.
       fakeSpeech.nextStartStatus = SpeechStatus.offlinePackMissing;
       await tester.tap(find.byKey(const Key('assistant_mic_button')));
       await tester.pumpAndSettle();
@@ -165,11 +181,36 @@ void main() {
       await tester.pumpAndSettle();
       expect(fakeSpeech.installPackCalls, 1);
 
-      // 2. When on-device STT is available, partial and final transcripts stream into editable field.
-      fakeSpeech.nextStartStatus = SpeechStatus.listening;
+      // 2. Denied permission offers App Settings recovery.
+      fakeSpeech.nextStartStatus = SpeechStatus.permissionDenied;
       await tester.tap(find.byKey(const Key('assistant_mic_button')));
       await tester.pumpAndSettle();
 
+      expect(
+        find.byKey(const Key('assistant_open_app_settings_button')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const Key('assistant_open_app_settings_button')),
+      );
+      await tester.pumpAndSettle();
+      expect(fakeSpeech.appSettingsCalls, 1);
+
+      // 3. Rapid double-tap while startListening() is in-flight only invokes startListening once.
+      final startBeforeRapidTap = fakeSpeech.startCalls;
+      fakeSpeech.pendingStartCompleter = Completer<SpeechStatus>();
+      await tester.tap(find.byKey(const Key('assistant_mic_button')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('assistant_mic_button')));
+      await tester.pump();
+      expect(fakeSpeech.startCalls, startBeforeRapidTap + 1);
+
+      fakeSpeech.pendingStartCompleter!.complete(SpeechStatus.listening);
+      fakeSpeech.pendingStartCompleter = null;
+      fakeSpeech.emit(const SpeechEvent(status: SpeechStatus.listening));
+      await tester.pumpAndSettle();
+
+      // 4. Streaming partial + manual typo fix stops listening and blocks stale late STT results.
       fakeSpeech.emit(
         const SpeechEvent(
           status: SpeechStatus.listening,
@@ -186,6 +227,13 @@ void main() {
         'pay tar umt',
       );
 
+      await tester.enterText(
+        find.byKey(const Key('assistant_prompt_field')),
+        'pay TAR UMT fees in 20m',
+      );
+      await tester.pump();
+
+      // A late final transcript queued before manual edit must NOT overwrite the user's edit.
       fakeSpeech.emit(
         const SpeechEvent(
           status: SpeechStatus.idle,
@@ -194,12 +242,14 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-
-      // User edits recognized typo inline before Preview & Confirm.
-      await tester.enterText(
-        find.byKey(const Key('assistant_prompt_field')),
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('assistant_prompt_field')))
+            .controller!
+            .text,
         'pay TAR UMT fees in 20m',
       );
+
       await tester.tap(find.byKey(const Key('assistant_parse_button')));
       await tester.pumpAndSettle();
       expect(find.text('Pay TAR UMT fees'), findsOneWidget);

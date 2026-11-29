@@ -1,6 +1,7 @@
 /// Lifecycle states reported by the strict on-device speech recognizer bridge.
 enum SpeechStatus {
   idle('idle'),
+  permissionPending('permission_pending'),
   listening('listening'),
   offlinePackMissing('offline_pack_missing'),
   permissionDenied('permission_denied'),
@@ -46,6 +47,8 @@ abstract interface class SpeechBridge {
 
   Future<void> openOfflineSpeechPackSettings();
 
+  Future<void> openAppSettings();
+
   void dispose();
 }
 
@@ -65,6 +68,9 @@ class NoopSpeechBridge implements SpeechBridge {
 
   @override
   Future<void> openOfflineSpeechPackSettings() async {}
+
+  @override
+  Future<void> openAppSettings() async {}
 
   @override
   void dispose() {}

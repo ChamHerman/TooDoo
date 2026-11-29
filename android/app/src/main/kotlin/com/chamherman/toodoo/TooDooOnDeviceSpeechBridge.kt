@@ -34,17 +34,85 @@ interface OnDeviceRecognizerSession {
     fun destroy()
 }
 
-private class AndroidOnDeviceSpeechSession(
+internal class AndroidOnDeviceSpeechSession(
     context: Context,
+    private val mainHandler: Handler = Handler(Looper.getMainLooper()),
+    private val speechRecognizerFactory: (Context) -> SpeechRecognizer? = { ctx ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx)
+        } else {
+            null
+        }
+    },
 ) : OnDeviceRecognizerSession {
     private val appContext = context.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
 
-    override fun startListening(intent: Intent, callbacks: OnDeviceSpeechCallbacks) {
-        val instance = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+    @Volatile
+    private var destroyed = false
+
+    private fun runOnMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
         } else {
+            mainHandler.post(action)
+        }
+    }
+
+    internal fun createRecognitionListener(callbacks: OnDeviceSpeechCallbacks): RecognitionListener =
+        object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+
+            override fun onEndOfSpeech() {
+                if (destroyed) return
+                callbacks.onEndOfSpeech()
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (destroyed) return
+                val text = extractTranscript(partialResults) ?: return
+                callbacks.onPartialTranscript(text)
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (destroyed) return
+                val text = extractTranscript(results)
+                if (text != null) {
+                    callbacks.onFinalTranscript(text)
+                } else {
+                    callbacks.onSpeechError("idle", "No speech detected. Try again or type manually.")
+                }
+            }
+
+            override fun onError(error: Int) {
+                if (destroyed) return
+                val (status, message) = when (error) {
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                    SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ->
+                        "offline_pack_missing" to "Offline speech pack is missing or unsupported on this device."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        "permission_denied" to "Microphone permission is required for dictation."
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                        "idle" to "No speech detected. Tap the mic to dictate again or edit manually."
+                    else ->
+                        "error" to "On-device speech recognizer reported error code $error."
+                }
+                callbacks.onSpeechError(status, message)
+            }
+        }
+
+    override fun startListening(intent: Intent, callbacks: OnDeviceSpeechCallbacks) {
+        if (destroyed) {
+            return
+        }
+        val instance = speechRecognizerFactory(appContext)
+        if (instance == null) {
             callbacks.onSpeechError(
                 "offline_pack_missing",
                 "On-device speech recognition requires Android 12 or newer.",
@@ -52,68 +120,31 @@ private class AndroidOnDeviceSpeechSession(
             return
         }
         recognizer = instance
-        instance.setRecognitionListener(
-            object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-
-                override fun onEndOfSpeech() {
-                    callbacks.onEndOfSpeech()
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val text = extractTranscript(partialResults) ?: return
-                    callbacks.onPartialTranscript(text)
-                }
-
-                override fun onResults(results: Bundle?) {
-                    val text = extractTranscript(results)
-                    if (text != null) {
-                        callbacks.onFinalTranscript(text)
-                    } else {
-                        callbacks.onSpeechError("idle", "No speech detected. Try again or type manually.")
-                    }
-                }
-
-                override fun onError(error: Int) {
-                    val (status, message) = when (error) {
-                        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
-                        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ->
-                            "offline_pack_missing" to "Offline speech pack is missing or unsupported on this device."
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                            "permission_denied" to "Microphone permission is required for dictation."
-                        SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                            "idle" to "No speech detected. Tap the mic to dictate again or edit manually."
-                        else ->
-                            "error" to "On-device speech recognizer reported error code $error."
-                    }
-                    callbacks.onSpeechError(status, message)
-                }
-            },
-        )
-        mainHandler.post {
+        val listener = createRecognitionListener(callbacks)
+        runOnMain {
+            if (destroyed || recognizer !== instance) {
+                return@runOnMain
+            }
+            instance.setRecognitionListener(listener)
             instance.startListening(intent)
         }
     }
 
     override fun stopListening() {
-        mainHandler.post {
+        runOnMain {
+            if (destroyed) {
+                return@runOnMain
+            }
             recognizer?.stopListening()
         }
     }
 
     override fun destroy() {
-        val current = recognizer
-        recognizer = null
-        if (current != null) {
-            mainHandler.post {
-                current.destroy()
-            }
+        destroyed = true
+        runOnMain {
+            val current = recognizer
+            recognizer = null
+            current?.destroy()
         }
     }
 
@@ -142,11 +173,16 @@ class TooDooOnDeviceSpeechBridge(
     private val eventEmitter: ((String, Map<String, Any?>) -> Unit)? = null,
 ) {
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: MethodChannel? = null
     private var activeSession: OnDeviceRecognizerSession? = null
+    private var stopTimeoutRunnable: Runnable? = null
 
     companion object {
         const val REQUEST_CODE_RECORD_AUDIO = 3102
+        private const val PREFS_NAME = "toodoo_speech_prefs"
+        private const val KEY_ASKED_RECORD_AUDIO = "asked_record_audio"
+        private const val STOP_CLEANUP_TIMEOUT_MS = 1500L
     }
 
     fun attachChannel(methodChannel: MethodChannel) {
@@ -169,9 +205,9 @@ class TooDooOnDeviceSpeechBridge(
         val granted = grantResults.isNotEmpty() &&
             grantResults[0] == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            emitStatus("idle", "Microphone granted. Tap mic to start dictation.")
+            startListening()
         } else {
-            emitStatus("permission_denied", "Microphone permission denied. Enable it in Settings or type manually.")
+            emitStatus("permission_denied", "Microphone permission denied. Enable it in App Settings or type manually.")
         }
     }
 
@@ -186,6 +222,10 @@ class TooDooOnDeviceSpeechBridge(
                 openOfflineSpeechPackSettings()
                 result.success(null)
             }
+            "openAppSettings" -> {
+                openAppSettings()
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
@@ -196,14 +236,26 @@ class TooDooOnDeviceSpeechBridge(
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasAudioPermission) {
-            activityProvider()?.let { activity ->
-                ActivityCompat.requestPermissions(
-                    activity,
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    REQUEST_CODE_RECORD_AUDIO,
+            val activeActivity = activityProvider()?.takeIf { !it.isFinishing && !it.isDestroyed }
+            if (activeActivity != null) {
+                val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val alreadyAsked = prefs.getBoolean(KEY_ASKED_RECORD_AUDIO, false)
+                val canShowRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                    activeActivity,
+                    Manifest.permission.RECORD_AUDIO,
                 )
+                if (!alreadyAsked || canShowRationale) {
+                    prefs.edit().putBoolean(KEY_ASKED_RECORD_AUDIO, true).apply()
+                    ActivityCompat.requestPermissions(
+                        activeActivity,
+                        arrayOf(Manifest.permission.RECORD_AUDIO),
+                        REQUEST_CODE_RECORD_AUDIO,
+                    )
+                    emitStatus("permission_pending", null)
+                    return "permission_pending"
+                }
             }
-            emitStatus("permission_denied", "Allow microphone access for on-device dictation.")
+            emitStatus("permission_denied", "Microphone permission denied. Enable it in App Settings or type manually.")
             return "permission_denied"
         }
 
@@ -218,6 +270,9 @@ class TooDooOnDeviceSpeechBridge(
         disposeSession()
         val session = recognizerFactory(appContext)
         activeSession = session
+        var resultingStatus = "listening"
+        var syncErrorStatus: String? = null
+
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -226,11 +281,13 @@ class TooDooOnDeviceSpeechBridge(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
-        emitStatus("listening", null)
+
+        var insideStartCall = true
         session.startListening(
             intent,
             object : OnDeviceSpeechCallbacks {
                 override fun onPartialTranscript(text: String) {
+                    if (activeSession !== session || !canEmitEvents()) return
                     emitEvent(
                         "onSpeechResult",
                         mapOf("transcript" to text, "isFinal" to false),
@@ -238,6 +295,8 @@ class TooDooOnDeviceSpeechBridge(
                 }
 
                 override fun onFinalTranscript(text: String) {
+                    if (activeSession !== session || !canEmitEvents()) return
+                    cancelPendingStopTimeout()
                     emitEvent(
                         "onSpeechResult",
                         mapOf("transcript" to text, "isFinal" to true),
@@ -247,45 +306,109 @@ class TooDooOnDeviceSpeechBridge(
                 }
 
                 override fun onEndOfSpeech() {
-                    emitStatus("idle", null)
+                    // Android fires onEndOfSpeech before onResults; keep the session alive
+                    // until onResults or onError completes.
                 }
 
                 override fun onSpeechError(status: String, message: String) {
+                    if (activeSession !== session) return
+                    if (insideStartCall) {
+                        syncErrorStatus = status
+                        resultingStatus = status
+                    }
                     disposeSession()
-                    emitStatus(status, message)
+                    if (canEmitEvents()) {
+                        emitStatus(status, message)
+                    }
                 }
             },
         )
-        return "listening"
+        insideStartCall = false
+
+        val resolvedSyncError = syncErrorStatus
+        if (resolvedSyncError == null && activeSession === session && canEmitEvents()) {
+            emitStatus("listening", null)
+        } else if (resolvedSyncError != null) {
+            resultingStatus = resolvedSyncError
+        }
+        return resultingStatus
     }
 
     private fun stopListening() {
-        activeSession?.stopListening()
-        disposeSession()
-        emitStatus("idle", null)
+        val currentSession = activeSession ?: run {
+            if (canEmitEvents()) {
+                emitStatus("idle", null)
+            }
+            return
+        }
+        cancelPendingStopTimeout()
+        currentSession.stopListening()
+        val timeout = Runnable {
+            if (activeSession === currentSession) {
+                disposeSession()
+                if (canEmitEvents()) {
+                    emitStatus("idle", null)
+                }
+            }
+        }
+        stopTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, STOP_CLEANUP_TIMEOUT_MS)
     }
 
     private fun openOfflineSpeechPackSettings() {
-        val voiceSettingsIntent = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        launchFirstResolvableActivity(
+            listOf(
+                Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+                buildAppDetailsIntent(),
+            ),
+        )
+    }
+
+    private fun openAppSettings() {
+        launchFirstResolvableActivity(listOf(buildAppDetailsIntent()))
+    }
+
+    private fun buildAppDetailsIntent(): Intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", appContext.packageName, null)
         }
-        try {
-            appContext.startActivity(voiceSettingsIntent)
-        } catch (_: RuntimeException) {
-            val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", appContext.packageName, null)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    private fun launchFirstResolvableActivity(candidates: List<Intent>) {
+        val activeActivity = activityProvider()?.takeIf { !it.isFinishing && !it.isDestroyed }
+        for (intent in candidates) {
+            val resolved = Intent(intent)
+            if (activeActivity == null) {
+                resolved.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            appContext.startActivity(fallbackIntent)
+            try {
+                if (activeActivity != null) {
+                    activeActivity.startActivity(resolved)
+                } else {
+                    appContext.startActivity(resolved)
+                }
+                return
+            } catch (_: RuntimeException) {
+                // Try the next candidate intent without failing the MethodChannel call.
+            }
         }
+    }
+
+    private fun cancelPendingStopTimeout() {
+        stopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        stopTimeoutRunnable = null
     }
 
     private fun disposeSession() {
-        activeSession?.destroy()
+        cancelPendingStopTimeout()
+        val session = activeSession
         activeSession = null
+        session?.destroy()
     }
 
+    private fun canEmitEvents(): Boolean = channel != null || eventEmitter != null
+
     private fun emitStatus(status: String, message: String?) {
+        if (!canEmitEvents()) return
         val payload = linkedMapOf<String, Any?>("status" to status)
         if (message != null) {
             payload["message"] = message
