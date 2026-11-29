@@ -13,27 +13,32 @@ import androidx.core.content.ContextCompat
 
 /**
  * Short-lived mediaPlayback foreground service for loud USAGE_ALARM alerts.
- * Strictly auto-silences after 60 seconds into a silent Sticky notification + Follow-Up Nag.
+ * Maintains independent 60-second auto-silence timers per reminder, preserves
+ * displaced concurrent Alarm notifications in the shade, and offloads SQLite
+ * handoff work onto [TooDooBackgroundRunner].
  */
 class TooDooAlarmPlaybackService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val activePayloads = linkedMapOf<String, NotificationPayload>()
+    private val timeoutRunnables = mutableMapOf<String, Runnable>()
+    private var foregroundReminderId: String? = null
     private var audioDriver: AlarmAudioDriver? = null
-    private val timeoutRunnable = Runnable { silenceActiveAlarmsOnTimeout() }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        runningInstance = this
+        synchronized(stateLock) {
+            runningInstance = this
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_ALARM_SERVICE) {
             val reminderId = intent.getStringExtra(TooDooContract.EXTRA_REMINDER_ID)?.trim()
             if (reminderId.isNullOrEmpty()) {
-                silenceAndStopForegroundOnly()
+                stopAllForegroundOnly()
             } else {
                 stopForReminder(reminderId)
             }
@@ -42,36 +47,58 @@ class TooDooAlarmPlaybackService : Service() {
 
         val payload = intent?.let { NotificationPayload.fromIntent(it) }
         if (payload == null) {
-            silenceAndStopForegroundOnly()
+            stopAllForegroundOnly()
             return START_NOT_STICKY
         }
 
-        val notification = TooDooNotificationHelper.buildDueNotification(
+        val canceledBeforeStart = synchronized(stateLock) {
+            pendingStopIds.remove(payload.reminderId)
+        }
+
+        val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val displacedPayload: NotificationPayload?
+        synchronized(lock) {
+            val prevId = foregroundReminderId
+            displacedPayload = if (prevId != null && prevId != payload.reminderId) {
+                activePayloads[prevId]
+            } else {
+                null
+            }
+            foregroundReminderId = payload.reminderId
+            activePayloads[payload.reminderId] = payload
+        }
+
+        if (displacedPayload != null) {
+            TooDooNotificationHelper.postNotification(this, displacedPayload, isRinging = true)
+        }
+        // Clear any separate tagged notification for the new foreground owner so only one alert shows.
+        notifManager.cancel(payload.reminderId, TooDooContract.DUE_NOTIFICATION_ID)
+
+        val foregroundNotif = TooDooNotificationHelper.buildDueNotification(
             context = this,
             payload = payload,
             isRinging = true,
         )
-        // Avoid showing duplicate tagged Due/Sticky notification alongside the ringing FGS notification.
-        val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        notifManager.cancel(payload.reminderId, TooDooContract.DUE_NOTIFICATION_ID)
-
+        // Always satisfy startForeground before potentially stopping on an already-canceled intent.
         ServiceCompat.startForeground(
             this,
             TooDooContract.DUE_NOTIFICATION_ID,
-            notification,
+            foregroundNotif,
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
         )
 
-        synchronized(lock) {
-            activePayloads[payload.reminderId] = payload
-            audioDriver?.stop()
-            val driver = audioDriverFactory()
-            audioDriver = driver
-            driver.start(this, payload.chimeId, payload.vibrationOnly)
+        if (canceledBeforeStart) {
+            stopForReminder(payload.reminderId)
+            return START_NOT_STICKY
+        }
 
-            mainHandler.removeCallbacks(timeoutRunnable)
+        synchronized(lock) {
+            startAudioDriverLocked(payload)
+            timeoutRunnables.remove(payload.reminderId)?.let { mainHandler.removeCallbacks(it) }
+            val timeoutTask = Runnable { silenceReminderOnTimeout(payload.reminderId) }
+            timeoutRunnables[payload.reminderId] = timeoutTask
             if (autoScheduleTimeout) {
-                mainHandler.postDelayed(timeoutRunnable, AUTO_SILENCE_TIMEOUT_MS)
+                mainHandler.postDelayed(timeoutTask, AUTO_SILENCE_TIMEOUT_MS)
             }
         }
         return START_NOT_STICKY
@@ -79,44 +106,78 @@ class TooDooAlarmPlaybackService : Service() {
 
     override fun onDestroy() {
         synchronized(lock) {
-            mainHandler.removeCallbacks(timeoutRunnable)
+            timeoutRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+            timeoutRunnables.clear()
             audioDriver?.stop()
             audioDriver = null
             activePayloads.clear()
+            foregroundReminderId = null
         }
-        if (runningInstance === this) {
-            runningInstance = null
+        synchronized(stateLock) {
+            if (runningInstance === this) {
+                runningInstance = null
+            }
         }
         super.onDestroy()
     }
 
-    /** Synchronously simulates the 60-second auto-silence timeout for Seam 2 Robolectric tests. */
-    fun handleSixtySecondTimeoutForTesting() {
-        silenceActiveAlarmsOnTimeout()
+    /**
+     * Synchronously simulates the 60-second auto-silence timeout for Seam 2 Robolectric tests.
+     * Passing null silences all currently active ringing reminders cleanly.
+     */
+    fun handleSixtySecondTimeoutForTesting(reminderId: String? = null) {
+        val targetIds = if (reminderId != null) {
+            listOf(reminderId)
+        } else {
+            synchronized(lock) { activePayloads.keys.toList() }
+        }
+        targetIds.forEach { silenceReminderOnTimeout(it) }
     }
 
     fun stopForReminder(reminderId: String) {
+        removeActiveAndRebalanceForeground(reminderId, notifyDisplacedCancel = true)
+    }
+
+    private fun startAudioDriverLocked(payload: NotificationPayload) {
+        audioDriver?.stop()
+        val driver = audioDriverFactory()
+        audioDriver = driver
+        driver.start(this, payload.chimeId, payload.vibrationOnly)
+    }
+
+    private fun removeActiveAndRebalanceForeground(
+        reminderId: String,
+        notifyDisplacedCancel: Boolean,
+    ): NotificationPayload? {
+        val removedPayload: NotificationPayload?
         val nextActive: NotificationPayload?
+        val wasForegroundOwner: Boolean
         synchronized(lock) {
-            activePayloads.remove(reminderId)
+            removedPayload = activePayloads.remove(reminderId)
+            timeoutRunnables.remove(reminderId)?.let { mainHandler.removeCallbacks(it) }
+            wasForegroundOwner = foregroundReminderId == reminderId
             nextActive = activePayloads.values.lastOrNull()
             if (nextActive == null) {
-                mainHandler.removeCallbacks(timeoutRunnable)
+                foregroundReminderId = null
                 audioDriver?.stop()
                 audioDriver = null
-            } else {
-                audioDriver?.stop()
-                val driver = audioDriverFactory()
-                audioDriver = driver
-                driver.start(this, nextActive.chimeId, nextActive.vibrationOnly)
+            } else if (wasForegroundOwner) {
+                foregroundReminderId = nextActive.reminderId
+                startAudioDriverLocked(nextActive)
             }
+        }
+
+        val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (notifyDisplacedCancel && !wasForegroundOwner) {
+            notifManager.cancel(reminderId, TooDooContract.DUE_NOTIFICATION_ID)
         }
 
         if (nextActive == null) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
-        } else {
-            val nextNotif = TooDooNotificationHelper.buildDueNotification(
+        } else if (wasForegroundOwner) {
+            notifManager.cancel(nextActive.reminderId, TooDooContract.DUE_NOTIFICATION_ID)
+            val promotedNotif = TooDooNotificationHelper.buildDueNotification(
                 context = this,
                 payload = nextActive,
                 isRinging = true,
@@ -124,68 +185,69 @@ class TooDooAlarmPlaybackService : Service() {
             ServiceCompat.startForeground(
                 this,
                 TooDooContract.DUE_NOTIFICATION_ID,
-                nextNotif,
+                promotedNotif,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
             )
         }
+        return removedPayload
     }
 
-    private fun silenceAndStopForegroundOnly() {
+    private fun stopAllForegroundOnly() {
+        val extraIds: List<String>
         synchronized(lock) {
-            mainHandler.removeCallbacks(timeoutRunnable)
+            extraIds = activePayloads.keys.filter { it != foregroundReminderId }
+            timeoutRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+            timeoutRunnables.clear()
             audioDriver?.stop()
             audioDriver = null
             activePayloads.clear()
+            foregroundReminderId = null
         }
+        val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        extraIds.forEach { notifManager.cancel(it, TooDooContract.DUE_NOTIFICATION_ID) }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun silenceActiveAlarmsOnTimeout() {
-        val timedOut = synchronized(lock) {
-            mainHandler.removeCallbacks(timeoutRunnable)
-            audioDriver?.stop()
-            audioDriver = null
-            val snapshot = activePayloads.values.toList()
-            activePayloads.clear()
-            snapshot
-        }
+    private fun silenceReminderOnTimeout(reminderId: String) {
+        val fallbackPayload = removeActiveAndRebalanceForeground(
+            reminderId = reminderId,
+            notifyDisplacedCancel = false,
+        ) ?: return
 
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
-
-        if (timedOut.isEmpty()) return
-
-        val store = TooDooNativeStore.openIfExists(applicationContext)
-        try {
-            timedOut.forEach { fallbackPayload ->
-                val startGen = TooDooStickyGuard.generationFor(applicationContext, fallbackPayload.reminderId)
-                val silentPayload = if (store != null) {
+        TooDooBackgroundRunner.runWork {
+            val appCtx = applicationContext
+            val startGen = TooDooStickyGuard.generationFor(appCtx, reminderId)
+            val store = TooDooNativeStore.openIfExists(appCtx)
+            val silentPayload = if (store != null) {
+                store.use { s ->
                     TooDooNativeReconciler.silenceAlarmAfterTimeout(
-                        context = applicationContext,
-                        store = store,
-                        reminderId = fallbackPayload.reminderId,
+                        context = appCtx,
+                        store = s,
+                        reminderId = reminderId,
                     )
-                } else if (fallbackPayload.sticky) {
-                    fallbackPayload.copy(silent = true)
-                } else {
-                    null
                 }
-
-                if (silentPayload != null) {
-                    TooDooStickyGuard.postIfNotCancelled(applicationContext, startGen, silentPayload)
-                }
+            } else if (fallbackPayload.sticky) {
+                fallbackPayload.copy(silent = true)
+            } else {
+                null
             }
-        } finally {
-            store?.close()
+
+            if (silentPayload != null) {
+                TooDooStickyGuard.postIfNotCancelled(appCtx, startGen, silentPayload)
+            }
+            TooDooNativeSyncBus.notifyDatabaseChanged()
         }
-        TooDooNativeSyncBus.notifyDatabaseChanged()
     }
 
     companion object {
         const val AUTO_SILENCE_TIMEOUT_MS = 60_000L
         const val ACTION_START_ALARM = "com.chamherman.toodoo.action.START_ALARM"
         const val ACTION_STOP_ALARM_SERVICE = "com.chamherman.toodoo.action.STOP_ALARM_SERVICE"
+
+        private val stateLock = Any()
+        private val pendingStopIds = hashSetOf<String>()
+        private val companionMainHandler = Handler(Looper.getMainLooper())
 
         @Volatile
         var audioDriverFactory: () -> AlarmAudioDriver = { TooDooChimeAudioDriver() }
@@ -205,11 +267,31 @@ class TooDooAlarmPlaybackService : Service() {
             }
 
         fun startAlarm(context: Context, payload: NotificationPayload) {
+            synchronized(stateLock) {
+                pendingStopIds.remove(payload.reminderId)
+            }
             ContextCompat.startForegroundService(context, buildStartIntent(context, payload))
         }
 
         fun stopReminder(context: Context, reminderId: String) {
-            runningInstance?.stopForReminder(reminderId)
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                val instance = synchronized(stateLock) {
+                    val running = runningInstance
+                    if (running == null) {
+                        pendingStopIds.add(reminderId)
+                    }
+                    running
+                }
+                instance?.stopForReminder(reminderId)
+            } else {
+                synchronized(stateLock) {
+                    pendingStopIds.add(reminderId)
+                }
+                companionMainHandler.post {
+                    val instance = synchronized(stateLock) { runningInstance }
+                    instance?.stopForReminder(reminderId)
+                }
+            }
         }
     }
 }

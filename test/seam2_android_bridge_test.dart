@@ -300,6 +300,83 @@ void main() {
       coordinator.removeListener(countListener);
     },
   );
+
+  test('onDatabaseUpdated reloads SQLite changes from native shade actions and dispose detaches handler', () async {
+    sqfliteFfiInit();
+    final db = await AppDatabase.openForTesting(databaseFactoryFfi);
+    addTearDown(db.close);
+
+    const channel = MethodChannel('com.chamherman.toodoo/platform');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async => null);
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final repository = SqliteReminderRepository(db);
+    final bridge = MethodChannelPlatformBridge(channel: channel);
+    var now = DateTime(2026, 11, 29, 14, 0);
+    final coordinator = ReminderCoordinator(
+      repository: repository,
+      clock: _MutableClock(() => now),
+      platformBridge: bridge,
+    );
+    await coordinator.initialize();
+
+    final created = await coordinator.createOneShotReminder(
+      OneShotReminderInput(
+        title: 'Shade Complete Sync Check',
+        triggerAt: now.add(const Duration(minutes: 5)),
+        alertMode: AlertMode.alarm,
+        sticky: true,
+      ),
+    );
+    now = now.add(const Duration(minutes: 5));
+    await coordinator.fireDueReminders();
+    expect(coordinator.dueReminders.map((r) => r.id), [created.id]);
+
+    var notifications = 0;
+    coordinator.addListener(() => notifications += 1);
+
+    // Simulate native BroadcastReceiver completing the reminder directly in SQLite.
+    await db.update(
+      'reminders',
+      {
+        'state': ReminderState.completed.storageKey,
+        'alarm_ringing': 0,
+        'missed_count': 0,
+        'updated_at': now.millisecondsSinceEpoch + 1000,
+      },
+      where: 'id = ?',
+      whereArgs: [created.id],
+    );
+
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('onDatabaseUpdated', null),
+          ),
+          (_) {},
+        );
+    await pumpEventQueue();
+
+    expect(coordinator.dueReminders, isEmpty);
+    expect(notifications, 1);
+
+    coordinator.dispose();
+    // Subsequent native sync message after dispose must not throw or notify.
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('onDatabaseUpdated', null),
+          ),
+          (_) {},
+        );
+    expect(notifications, 1);
+  });
 }
 
 class _MutableClock implements Clock {

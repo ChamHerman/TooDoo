@@ -22,4 +22,9 @@ object TooDooBackgroundRunner {
             }
         }
     }
+
+    fun runWork(block: () -> Unit) {
+        val executor = executorOverride ?: defaultExecutor
+        executor.execute(block)
+    }
 }

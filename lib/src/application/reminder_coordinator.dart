@@ -119,6 +119,7 @@ class ReminderCoordinator extends ChangeNotifier {
   void dispose() {
     _platformBridge.setNotificationTapHandler(null);
     _platformBridge.setHealthCheckChangedHandler(null);
+    _platformBridge.setDatabaseChangedHandler(null);
     super.dispose();
   }
 

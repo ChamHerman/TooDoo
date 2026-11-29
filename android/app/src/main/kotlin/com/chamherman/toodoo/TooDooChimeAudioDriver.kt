@@ -53,8 +53,9 @@ class TooDooChimeAudioDriver : AlarmAudioDriver {
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
 
+        var track: AudioTrack? = null
         try {
-            val track = AudioTrack.Builder()
+            track = AudioTrack.Builder()
                 .setAudioAttributes(attributes)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufferBytes)
@@ -65,6 +66,10 @@ class TooDooChimeAudioDriver : AlarmAudioDriver {
             track.play()
             audioTrack = track
         } catch (_: Throwable) {
+            try {
+                track?.release()
+            } catch (_: Throwable) {
+            }
             // Gracefully tolerate headless environments without an active audio mixer.
         }
     }
@@ -78,7 +83,7 @@ class TooDooChimeAudioDriver : AlarmAudioDriver {
         val timings = when (chimeId) {
             "soft_pulse" -> longArrayOf(0, 220, 280, 220, 680)
             "phosphor_bell" -> longArrayOf(0, 320, 180, 320, 580)
-            "clear_chime" -> longArrayOf(0, 180, 140, 180, 140, 240, 520)
+            "retro_radar" -> longArrayOf(0, 180, 140, 180, 140, 240, 520)
             else -> longArrayOf(0, 260, 160, 260, 520)
         }
         val amplitudes = when (chimeId) {
@@ -141,7 +146,7 @@ class TooDooChimeAudioDriver : AlarmAudioDriver {
             val patternHz = when (chimeId) {
                 "phosphor_bell" -> doubleArrayOf(659.25, 880.0, 659.25, 0.0)
                 "soft_pulse" -> doubleArrayOf(440.0, 0.0, 523.25, 0.0)
-                "clear_chime" -> doubleArrayOf(587.33, 783.99, 1046.50, 0.0)
+                "retro_radar" -> doubleArrayOf(587.33, 783.99, 1046.50, 0.0)
                 else -> doubleArrayOf(880.0, 0.0, 880.0, 0.0) // classic_beep
             }
             val stepSamples = (SAMPLE_RATE * 0.25).toInt()

@@ -55,7 +55,9 @@ object TooDooNotificationHelper {
                 "Loud Alarms",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "Loud Alarm-mode Reminders"
+                description = "Loud Alarm-mode Reminders (audio managed on USAGE_ALARM)"
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             },
             NotificationChannel(
@@ -63,9 +65,9 @@ object TooDooNotificationHelper {
                 "Loud Alarms (Vibrate Only)",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "Vibration-only Alarm-mode Reminders"
+                description = "Vibration-only Alarm-mode Reminders (haptics managed on USAGE_ALARM)"
                 setSound(null, null)
-                enableVibration(true)
+                enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             },
             NotificationChannel(
@@ -255,12 +257,16 @@ object TooDooNotificationHelper {
         return builder.build()
     }
 
-    fun postNotification(context: Context, payload: NotificationPayload) {
+    fun postNotification(
+        context: Context,
+        payload: NotificationPayload,
+        isRinging: Boolean = false,
+    ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(
             payload.reminderId,
             TooDooContract.DUE_NOTIFICATION_ID,
-            buildDueNotification(context, payload),
+            buildDueNotification(context, payload, isRinging = isRinging),
         )
     }
 

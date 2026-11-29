@@ -15,9 +15,15 @@ class NotificationActionReceiver : BroadcastReceiver() {
         TooDooBackgroundRunner.runAsync(this) {
             when (action) {
                 ACTION_STOP_ALARM -> handleStopAlarm(context, reminderId)
-                ACTION_DONE -> handleDone(context, reminderId)
-                ACTION_SNOOZE_15M -> handleSnooze(context, reminderId, 15 * 60_000L)
-                ACTION_SNOOZE_1H -> handleSnooze(context, reminderId, 60 * 60_000L)
+                ACTION_DONE -> resolveAndReschedule(context, reminderId) { store ->
+                    TooDooNativeReconciler.completeFromShade(context, store, reminderId)
+                }
+                ACTION_SNOOZE_15M -> resolveAndReschedule(context, reminderId) { store ->
+                    TooDooNativeReconciler.snoozeFromShade(context, store, reminderId, 15 * 60_000L)
+                }
+                ACTION_SNOOZE_1H -> resolveAndReschedule(context, reminderId) { store ->
+                    TooDooNativeReconciler.snoozeFromShade(context, store, reminderId, 60 * 60_000L)
+                }
             }
         }
     }
@@ -25,17 +31,13 @@ class NotificationActionReceiver : BroadcastReceiver() {
     private fun handleStopAlarm(context: Context, reminderId: String) {
         TooDooAlarmPlaybackService.stopReminder(context, reminderId)
         val startGen = TooDooStickyGuard.generationFor(context, reminderId)
-        val store = TooDooNativeStore.openIfExists(context)
-        val silentPayload = if (store != null) {
-            store.use { s ->
-                TooDooNativeReconciler.silenceAlarmAfterTimeout(
-                    context = context,
-                    store = s,
-                    reminderId = reminderId,
-                )
-            }
-        } else {
-            null
+        val store = TooDooNativeStore.openIfExists(context) ?: return
+        val silentPayload = store.use { s ->
+            TooDooNativeReconciler.silenceAlarmAfterTimeout(
+                context = context,
+                store = s,
+                reminderId = reminderId,
+            )
         }
         if (silentPayload != null) {
             TooDooStickyGuard.postIfNotCancelled(context, startGen, silentPayload)
@@ -43,41 +45,18 @@ class NotificationActionReceiver : BroadcastReceiver() {
         TooDooNativeSyncBus.notifyDatabaseChanged()
     }
 
-    private fun handleDone(context: Context, reminderId: String) {
+    private fun resolveAndReschedule(
+        context: Context,
+        reminderId: String,
+        mutate: (TooDooNativeStore) -> Unit,
+    ) {
         TooDooAlarmPlaybackService.stopReminder(context, reminderId)
         TooDooNotificationHelper.cancelNotification(context, reminderId)
         TooDooAlarmScheduler.cancelTrigger(context, reminderId)
 
-        val store = TooDooNativeStore.openIfExists(context)
-        if (store != null) {
-            store.use { s ->
-                TooDooNativeReconciler.completeFromShade(
-                    context = context,
-                    store = s,
-                    reminderId = reminderId,
-                )
-            }
-            TooDooNativeSyncBus.notifyDatabaseChanged()
-        }
-    }
-
-    private fun handleSnooze(context: Context, reminderId: String, durationMillis: Long) {
-        TooDooAlarmPlaybackService.stopReminder(context, reminderId)
-        TooDooNotificationHelper.cancelNotification(context, reminderId)
-        TooDooAlarmScheduler.cancelTrigger(context, reminderId)
-
-        val store = TooDooNativeStore.openIfExists(context)
-        if (store != null) {
-            store.use { s ->
-                TooDooNativeReconciler.snoozeFromShade(
-                    context = context,
-                    store = s,
-                    reminderId = reminderId,
-                    durationMillis = durationMillis,
-                )
-            }
-            TooDooNativeSyncBus.notifyDatabaseChanged()
-        }
+        val store = TooDooNativeStore.openIfExists(context) ?: return
+        store.use(mutate)
+        TooDooNativeSyncBus.notifyDatabaseChanged()
     }
 
     companion object {
