@@ -30,6 +30,7 @@ object TooDooStorageKeys {
 object TooDooContract {
     const val CHANNEL_NAME = "com.chamherman.toodoo/platform"
     const val SECURE_STORAGE_CHANNEL_NAME = "com.chamherman.toodoo/secure_storage"
+    const val SPEECH_CHANNEL_NAME = "com.chamherman.toodoo/speech"
 
     const val CHANNEL_NORMAL = "toodoo_normal"
     const val CHANNEL_NORMAL_VIBRATE = "toodoo_normal_vibrate"

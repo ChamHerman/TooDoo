@@ -7,6 +7,7 @@ import '../domain/app_preferences.dart';
 import '../domain/assistant_models.dart';
 import '../domain/id_generator.dart';
 import '../domain/platform_contracts.dart';
+import '../domain/speech_contracts.dart';
 import '../domain/quiet_hours.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
@@ -34,11 +35,13 @@ class ReminderCoordinator extends ChangeNotifier {
     required Clock clock,
     required PlatformBridge platformBridge,
     SecureStorage? secureStorage,
+    SpeechBridge? speechBridge,
   }) : this._internal(
          repository,
          clock,
          platformBridge,
          secureStorage ?? MemorySecureStorage(),
+         speechBridge ?? const NoopSpeechBridge(),
        );
 
   ReminderCoordinator._internal(
@@ -46,15 +49,18 @@ class ReminderCoordinator extends ChangeNotifier {
     this._clock,
     this._platformBridge,
     this._secureStorage,
+    this._speechBridge,
   );
 
   final SqliteReminderRepository _repository;
   final Clock _clock;
   final PlatformBridge _platformBridge;
   final SecureStorage _secureStorage;
+  final SpeechBridge _speechBridge;
   final BackupService _backupService = const BackupService();
 
   SecureStorage get secureStorage => _secureStorage;
+  SpeechBridge get speechBridge => _speechBridge;
 
   List<Reminder> _timelineReminders = const [];
   QuietHoursConfig _quietHours = const QuietHoursConfig();
@@ -131,6 +137,7 @@ class ReminderCoordinator extends ChangeNotifier {
     _platformBridge.setNotificationTapHandler(null);
     _platformBridge.setHealthCheckChangedHandler(null);
     _platformBridge.setDatabaseChangedHandler(null);
+    _speechBridge.dispose();
     super.dispose();
   }
 

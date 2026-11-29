@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../application/reminder_coordinator.dart';
@@ -5,6 +7,7 @@ import '../domain/assistant_models.dart';
 import '../domain/offline_quick_parser.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
+import '../domain/speech_contracts.dart';
 import 'retro_controls.dart';
 import 'time_formatting.dart';
 import 'toodoo_theme.dart';
@@ -35,18 +38,97 @@ class AssistantSheet extends StatefulWidget {
 
 class _AssistantSheetState extends State<AssistantSheet> {
   final TextEditingController _promptController = TextEditingController();
+  StreamSubscription<SpeechEvent>? _speechSubscription;
+  SpeechStatus _speechStatus = SpeechStatus.idle;
+  String? _speechMessage;
   AssistantReminderDraft? _draft;
   bool _stickyManuallyToggled = false;
   String? _statusNote;
   bool _saving = false;
 
   @override
+  void initState() {
+    super.initState();
+    _speechSubscription = widget.coordinator.speechBridge.events.listen(
+      _onSpeechEvent,
+    );
+  }
+
+  @override
   void dispose() {
+    _speechSubscription?.cancel();
+    if (_speechStatus == SpeechStatus.listening) {
+      unawaited(widget.coordinator.speechBridge.stopListening());
+    }
     _promptController.dispose();
     super.dispose();
   }
 
+  void _onSpeechEvent(SpeechEvent event) {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _speechStatus = event.status;
+      _speechMessage = event.message;
+      final incoming = event.transcript.trim();
+      if (incoming.isNotEmpty) {
+        _promptController.value = TextEditingValue(
+          text: incoming,
+          selection: TextSelection.collapsed(offset: incoming.length),
+        );
+        final currentDraft = _draft;
+        final normalized = incoming.replaceAll(RegExp(r'\s+'), ' ');
+        if (currentDraft != null &&
+            normalized != currentDraft.sourceTranscript) {
+          _draft = null;
+          _stickyManuallyToggled = false;
+        }
+        if (event.isFinal) {
+          _statusNote = null;
+        }
+      } else if (event.status == SpeechStatus.idle &&
+          event.message != null &&
+          event.message!.isNotEmpty) {
+        _statusNote = event.message;
+      }
+    });
+  }
+
+  Future<void> _toggleMicrophone() async {
+    if (_saving) {
+      return;
+    }
+    final speechBridge = widget.coordinator.speechBridge;
+    if (_speechStatus == SpeechStatus.listening) {
+      await speechBridge.stopListening();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _speechStatus = SpeechStatus.idle;
+      });
+      return;
+    }
+
+    final status = await speechBridge.startListening();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _speechStatus = status;
+      if (status == SpeechStatus.listening) {
+        _speechMessage = null;
+        _statusNote = null;
+      }
+    });
+  }
+
   void _onPromptChanged(String value) {
+    if (_speechStatus == SpeechStatus.listening) {
+      unawaited(widget.coordinator.speechBridge.stopListening());
+      _speechStatus = SpeechStatus.idle;
+    }
     final currentDraft = _draft;
     if (currentDraft == null) {
       return;
@@ -152,28 +234,104 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 ),
                 const Spacer(),
                 Text(
-                  'Offline Quick-Parser',
+                  _speechStatus == SpeechStatus.listening
+                      ? 'On-Device STT · Listening'
+                      : 'On-Device STT & Quick-Parser',
                   style: TooDooTheme.monoNumeric.copyWith(
                     fontSize: 11,
-                    color: TooDooColors.textMuted,
+                    color: _speechStatus == SpeechStatus.listening
+                        ? TooDooColors.urgencyCoral
+                        : TooDooColors.textMuted,
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 12),
-            TextField(
-              key: const Key('assistant_prompt_field'),
-              controller: _promptController,
-              maxLines: 3,
-              minLines: 1,
-              textInputAction: TextInputAction.done,
-              onChanged: _onPromptChanged,
-              onSubmitted: (_) => _parseCurrentInput(),
-              decoration: const InputDecoration(
-                labelText: 'Describe a Reminder or shortcut',
-                hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "call mom tomorrow"',
-              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const Key('assistant_prompt_field'),
+                    controller: _promptController,
+                    maxLines: 3,
+                    minLines: 1,
+                    textInputAction: TextInputAction.done,
+                    onChanged: _onPromptChanged,
+                    onSubmitted: (_) => _parseCurrentInput(),
+                    decoration: const InputDecoration(
+                      labelText: 'Describe a Reminder or shortcut',
+                      hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "call mom tomorrow"',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  key: const Key('assistant_mic_button'),
+                  tooltip: _speechStatus == SpeechStatus.listening
+                      ? 'Stop dictation'
+                      : 'Dictate on-device',
+                  onPressed: _saving ? null : _toggleMicrophone,
+                  style: IconButton.styleFrom(
+                    backgroundColor: _speechStatus == SpeechStatus.listening
+                        ? TooDooColors.urgencyCoral.withValues(alpha: 0.22)
+                        : TooDooColors.surfaceElevated,
+                    foregroundColor: _speechStatus == SpeechStatus.listening
+                        ? TooDooColors.urgencyCoral
+                        : accent,
+                    minimumSize: const Size(48, 48),
+                  ),
+                  icon: Icon(
+                    _speechStatus == SpeechStatus.listening
+                        ? Icons.stop_rounded
+                        : Icons.mic_none_rounded,
+                  ),
+                ),
+              ],
             ),
+            if (_speechStatus == SpeechStatus.offlinePackMissing) ...[
+              const SizedBox(height: 10),
+              RetroSurfaceCard(
+                key: const Key('assistant_offline_pack_notice'),
+                borderColor: TooDooColors.amberAccent.withValues(alpha: 0.7),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      _speechMessage ?? 'On-device speech pack not installed. TooDoo refuses cloud STT to keep audio private — download an offline voice pack or type manually.',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: TooDooColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton(
+                        key: const Key('assistant_install_speech_pack_button'),
+                        onPressed: () => widget.coordinator.speechBridge
+                            .openOfflineSpeechPackSettings(),
+                        child: const Text('Install Offline Speech Pack'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ] else if (_speechStatus == SpeechStatus.permissionDenied ||
+                _speechStatus == SpeechStatus.error) ...[
+              const SizedBox(height: 10),
+              Text(
+                _speechMessage ??
+                    (_speechStatus == SpeechStatus.permissionDenied
+                        ? 'Microphone access denied. Grant audio permission or type manually.'
+                        : 'On-device dictation unavailable. Type manually or try again.'),
+                key: const Key('assistant_speech_status_note'),
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: TooDooColors.amberAccent,
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             Row(
               children: [

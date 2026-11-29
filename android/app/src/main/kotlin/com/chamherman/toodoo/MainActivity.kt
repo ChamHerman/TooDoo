@@ -23,6 +23,13 @@ class MainActivity : FlutterActivity() {
         TooDooSecureStorageChannelHandler(KeystoreSecureStorage(this))
     }
 
+    private val speechBridge by lazy {
+        TooDooOnDeviceSpeechBridge(
+            context = this,
+            activityProvider = { this },
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureLowGlareEdgeToEdge()
@@ -42,11 +49,15 @@ class MainActivity : FlutterActivity() {
         secureStorageHandler.attachChannel(
             MethodChannel(messenger, TooDooContract.SECURE_STORAGE_CHANNEL_NAME),
         )
+        speechBridge.attachChannel(
+            MethodChannel(messenger, TooDooContract.SPEECH_CHANNEL_NAME),
+        )
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         channelHandler.detachChannel()
         secureStorageHandler.detachChannel()
+        speechBridge.detachChannel()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -57,6 +68,7 @@ class MainActivity : FlutterActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         channelHandler.onPermissionResult(requestCode)
+        speechBridge.onPermissionResult(requestCode, grantResults)
     }
 
     private fun configureLowGlareEdgeToEdge() {
