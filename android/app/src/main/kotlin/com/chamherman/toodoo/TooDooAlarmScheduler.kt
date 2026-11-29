@@ -6,9 +6,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** Schedules exact or graceful fallback AlarmManager triggers without Play-banned permissions. */
+/** Schedules exact, fallback, or delayed Sticky recovery AlarmManager triggers. */
 object TooDooAlarmScheduler {
     private const val ALARM_REQUEST_CODE = 2001
+    private const val STICKY_RECOVER_REQUEST_CODE = 2002
 
     private fun buildTriggerIntent(context: Context, reminderId: String): Intent =
         Intent(context, AlarmTriggerReceiver::class.java).apply {
@@ -50,6 +51,23 @@ object TooDooAlarmScheduler {
         return false
     }
 
+    fun scheduleStickyRecover(context: Context, reminderId: String, triggerAtMillis: Long) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(context, StickyDismissedReceiver::class.java).apply {
+            action = StickyDismissedReceiver.ACTION_STICKY_RECOVER
+            data = TooDooContract.reminderDataUri(reminderId)
+            identifier = reminderId
+            putExtra(TooDooContract.EXTRA_REMINDER_ID, reminderId)
+        }
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            STICKY_RECOVER_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+    }
+
     fun cancelTrigger(context: Context, reminderId: String) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pendingIntent = PendingIntent.getBroadcast(
@@ -65,14 +83,27 @@ object TooDooAlarmScheduler {
     }
 }
 
-/**
- * Receives AlarmManager trigger broadcasts and presents Due notifications.
- * Direct SQLite Quiet Hours reconciliation while cold-killed lands in Ticket #11.
- */
+/** Receives AlarmManager trigger broadcasts, reconciles local SQLite, and posts Due alerts. */
 class AlarmTriggerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val payload = NotificationPayload.fromIntent(intent) ?: return
-        TooDooNotificationHelper.postNotification(context, payload)
+        val fallbackPayload = NotificationPayload.fromIntent(intent) ?: return
+        TooDooBackgroundRunner.runAsync(this) {
+            val store = TooDooNativeStore.openIfExists(context)
+            val payloadToPost = if (store != null) {
+                store.use { s ->
+                    TooDooNativeReconciler.reconcileScheduledTrigger(
+                        context = context,
+                        store = s,
+                        reminderId = fallbackPayload.reminderId,
+                    )
+                }
+            } else {
+                fallbackPayload
+            }
+            if (payloadToPost != null) {
+                TooDooNotificationHelper.postNotification(context, payloadToPost)
+            }
+        }
     }
 
     companion object {

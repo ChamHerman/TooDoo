@@ -183,7 +183,7 @@ class ReminderCoordinator extends ChangeNotifier {
   }
 
   /// Runs periodic tick maintenance: cleans >=7d Trash, refreshes Health Check,
-  /// and triggers due reminders.
+  /// syncs timeline with SQLite, and triggers due reminders.
   Future<void> runPeriodicMaintenance() {
     return _enqueue(() async {
       await _cleanupExpiredDeletedRemindersLocked();
@@ -191,7 +191,12 @@ class ReminderCoordinator extends ChangeNotifier {
       await _refreshHealthCheckLocked(notify: false);
       final healthChanged = _healthCheckStatus != previousHealth;
       final dueChanged = await _fireDueRemindersLocked(notify: false);
-      if (healthChanged && !dueChanged) {
+      if (!dueChanged) {
+        await _reloadTimeline();
+      }
+      if (healthChanged || dueChanged) {
+        notifyListeners();
+      } else {
         notifyListeners();
       }
     });

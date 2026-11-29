@@ -10,6 +10,8 @@ import androidx.core.app.NotificationCompat
 
 /** Builds and posts low-glare, privacy-aware Android notifications for Due Reminders. */
 object TooDooNotificationHelper {
+    private const val STICKY_DISMISS_REQUEST_CODE = 2003
+
     @Volatile
     private var initializedPackage: String? = null
 
@@ -108,12 +110,29 @@ object TooDooNotificationHelper {
             .setAutoCancel(!payload.sticky)
             .setOngoing(payload.sticky)
             .setSilent(payload.silent)
+            .setOnlyAlertOnce(payload.silent)
             .setPriority(
                 if (isAlarm) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT,
             )
             .setCategory(
                 if (isAlarm) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER,
             )
+
+        if (payload.sticky) {
+            val deleteIntent = Intent(context, StickyDismissedReceiver::class.java).apply {
+                action = StickyDismissedReceiver.ACTION_STICKY_DISMISSED
+                data = TooDooContract.reminderDataUri(payload.reminderId)
+                identifier = payload.reminderId
+                putExtra(TooDooContract.EXTRA_REMINDER_ID, payload.reminderId)
+            }
+            val deletePendingIntent = PendingIntent.getBroadcast(
+                context,
+                STICKY_DISMISS_REQUEST_CODE,
+                deleteIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.setDeleteIntent(deletePendingIntent)
+        }
 
         if (payload.maskOnLockScreen) {
             val publicVersion = NotificationCompat.Builder(context, channelId)
@@ -142,6 +161,7 @@ object TooDooNotificationHelper {
     }
 
     fun cancelNotification(context: Context, reminderId: String) {
+        TooDooStickyGuard.clear(context, reminderId)
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(reminderId, TooDooContract.DUE_NOTIFICATION_ID)
     }

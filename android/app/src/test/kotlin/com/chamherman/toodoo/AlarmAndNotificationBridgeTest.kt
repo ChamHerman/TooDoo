@@ -12,6 +12,7 @@ import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -25,6 +26,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlarmManager
+import java.util.concurrent.Executor
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -34,7 +36,13 @@ class AlarmAndNotificationBridgeTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TooDooBackgroundRunner.executorOverride = Executor { runnable -> runnable.run() }
         TooDooNotificationHelper.resetChannelCacheForTesting()
+    }
+
+    @After
+    fun tearDown() {
+        TooDooBackgroundRunner.executorOverride = null
     }
 
     @Test
