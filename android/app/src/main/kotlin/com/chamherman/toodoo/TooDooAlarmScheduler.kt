@@ -6,7 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** Schedules exact, fallback, or delayed Sticky recovery AlarmManager triggers. */
+/** Schedules exact, fallback, and delayed Sticky recovery AlarmManager triggers cleanly. */
 object TooDooAlarmScheduler {
     private const val ALARM_REQUEST_CODE = 2001
     private const val STICKY_RECOVER_REQUEST_CODE = 2002
@@ -16,6 +16,14 @@ object TooDooAlarmScheduler {
             action = AlarmTriggerReceiver.ACTION_ALARM_TRIGGER
             data = TooDooContract.reminderDataUri(reminderId)
             identifier = reminderId
+        }
+
+    private fun buildStickyRecoverIntent(context: Context, reminderId: String): Intent =
+        Intent(context, StickyDismissedReceiver::class.java).apply {
+            action = StickyDismissedReceiver.ACTION_STICKY_RECOVER
+            data = TooDooContract.reminderDataUri(reminderId)
+            identifier = reminderId
+            putExtra(TooDooContract.EXTRA_REMINDER_ID, reminderId)
         }
 
     fun scheduleTrigger(context: Context, request: TriggerRequest): Boolean {
@@ -53,22 +61,31 @@ object TooDooAlarmScheduler {
 
     fun scheduleStickyRecover(context: Context, reminderId: String, triggerAtMillis: Long) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, StickyDismissedReceiver::class.java).apply {
-            action = StickyDismissedReceiver.ACTION_STICKY_RECOVER
-            data = TooDooContract.reminderDataUri(reminderId)
-            identifier = reminderId
-            putExtra(TooDooContract.EXTRA_REMINDER_ID, reminderId)
-        }
         val pendingIntent = PendingIntent.getBroadcast(
             context,
             STICKY_RECOVER_REQUEST_CODE,
-            intent,
+            buildStickyRecoverIntent(context, reminderId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
     }
 
+    fun cancelStickyRecover(context: Context, reminderId: String) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            STICKY_RECOVER_REQUEST_CODE,
+            buildStickyRecoverIntent(context, reminderId),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (pendingIntent != null) {
+            alarmManager.cancel(pendingIntent)
+            pendingIntent.cancel()
+        }
+    }
+
     fun cancelTrigger(context: Context, reminderId: String) {
+        cancelStickyRecover(context, reminderId)
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pendingIntent = PendingIntent.getBroadcast(
             context,
@@ -88,6 +105,7 @@ class AlarmTriggerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val fallbackPayload = NotificationPayload.fromIntent(intent) ?: return
         TooDooBackgroundRunner.runAsync(this) {
+            val startGen = TooDooStickyGuard.generationFor(context, fallbackPayload.reminderId)
             val store = TooDooNativeStore.openIfExists(context)
             val payloadToPost = if (store != null) {
                 store.use { s ->
@@ -101,7 +119,7 @@ class AlarmTriggerReceiver : BroadcastReceiver() {
                 fallbackPayload
             }
             if (payloadToPost != null) {
-                TooDooNotificationHelper.postNotification(context, payloadToPost)
+                TooDooStickyGuard.postIfNotCancelled(context, startGen, payloadToPost)
             }
         }
     }

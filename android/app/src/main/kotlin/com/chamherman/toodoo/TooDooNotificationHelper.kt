@@ -8,7 +8,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 
-/** Builds and posts low-glare, privacy-aware Android notifications for Due Reminders. */
+/** Builds, posts, and cleanly cancels low-glare, privacy-aware Android notifications. */
 object TooDooNotificationHelper {
     private const val STICKY_DISMISS_REQUEST_CODE = 2003
 
@@ -22,7 +22,7 @@ object TooDooNotificationHelper {
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (initializedPackage == context.packageName &&
-            manager.getNotificationChannel(TooDooContract.CHANNEL_ALARM_VIBRATE) != null
+            manager.getNotificationChannel(TooDooContract.CHANNEL_SILENT) != null
         ) {
             return
         }
@@ -64,13 +64,30 @@ object TooDooNotificationHelper {
                 enableVibration(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             },
+            NotificationChannel(
+                TooDooContract.CHANNEL_SILENT,
+                "Silent Sticky & Quiet Alerts",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Silent Sticky recovery and Quiet Hours downgraded notifications"
+                setSound(null, null)
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
         )
         channels.forEach { manager.createNotificationChannel(it) }
         initializedPackage = context.packageName
     }
 
-    fun channelIdFor(alertMode: String, vibrationOnly: Boolean): String {
-        val isAlarm = alertMode == "alarm"
+    fun channelIdFor(
+        alertMode: String,
+        vibrationOnly: Boolean,
+        silent: Boolean = false,
+    ): String {
+        if (silent) {
+            return TooDooContract.CHANNEL_SILENT
+        }
+        val isAlarm = alertMode == TooDooStorageKeys.ALERT_ALARM
         return when {
             isAlarm && vibrationOnly -> TooDooContract.CHANNEL_ALARM_VIBRATE
             isAlarm -> TooDooContract.CHANNEL_ALARM
@@ -79,10 +96,22 @@ object TooDooNotificationHelper {
         }
     }
 
+    private fun buildDeleteIntent(context: Context, reminderId: String): Intent =
+        Intent(context, StickyDismissedReceiver::class.java).apply {
+            action = StickyDismissedReceiver.ACTION_STICKY_DISMISSED
+            data = TooDooContract.reminderDataUri(reminderId)
+            identifier = reminderId
+            putExtra(TooDooContract.EXTRA_REMINDER_ID, reminderId)
+        }
+
     fun buildDueNotification(context: Context, payload: NotificationPayload): Notification {
         ensureChannels(context)
-        val isAlarm = payload.alertMode == "alarm"
-        val channelId = channelIdFor(payload.alertMode, payload.vibrationOnly)
+        val isAlarm = payload.alertMode == TooDooStorageKeys.ALERT_ALARM
+        val channelId = channelIdFor(
+            alertMode = payload.alertMode,
+            vibrationOnly = payload.vibrationOnly,
+            silent = payload.silent,
+        )
         val contentTitle = if (payload.missedCount > 1) {
             "TooDoo · Missed ×${payload.missedCount}"
         } else {
@@ -109,26 +138,26 @@ object TooDooNotificationHelper {
             .setContentIntent(tapPendingIntent)
             .setAutoCancel(!payload.sticky)
             .setOngoing(payload.sticky)
+            // Keep each silent reminder in its own group so AndroidX setSilent(true) does not merge into "silent".
+            .setGroup("toodoo_${payload.reminderId}")
             .setSilent(payload.silent)
             .setOnlyAlertOnce(payload.silent)
             .setPriority(
-                if (isAlarm) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT,
+                when {
+                    payload.silent -> NotificationCompat.PRIORITY_LOW
+                    isAlarm -> NotificationCompat.PRIORITY_HIGH
+                    else -> NotificationCompat.PRIORITY_DEFAULT
+                },
             )
             .setCategory(
                 if (isAlarm) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER,
             )
 
         if (payload.sticky) {
-            val deleteIntent = Intent(context, StickyDismissedReceiver::class.java).apply {
-                action = StickyDismissedReceiver.ACTION_STICKY_DISMISSED
-                data = TooDooContract.reminderDataUri(payload.reminderId)
-                identifier = payload.reminderId
-                putExtra(TooDooContract.EXTRA_REMINDER_ID, payload.reminderId)
-            }
             val deletePendingIntent = PendingIntent.getBroadcast(
                 context,
                 STICKY_DISMISS_REQUEST_CODE,
-                deleteIntent,
+                buildDeleteIntent(context, payload.reminderId),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             builder.setDeleteIntent(deletePendingIntent)
@@ -161,7 +190,14 @@ object TooDooNotificationHelper {
     }
 
     fun cancelNotification(context: Context, reminderId: String) {
-        TooDooStickyGuard.clear(context, reminderId)
+        TooDooStickyGuard.clearOnResolution(context, reminderId)
+        TooDooAlarmScheduler.cancelStickyRecover(context, reminderId)
+        PendingIntent.getBroadcast(
+            context,
+            STICKY_DISMISS_REQUEST_CODE,
+            buildDeleteIntent(context, reminderId),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        )?.cancel()
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(reminderId, TooDooContract.DUE_NOTIFICATION_ID)
     }

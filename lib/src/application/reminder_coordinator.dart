@@ -186,6 +186,7 @@ class ReminderCoordinator extends ChangeNotifier {
   /// syncs timeline with SQLite, and triggers due reminders.
   Future<void> runPeriodicMaintenance() {
     return _enqueue(() async {
+      final previousTimeline = _timelineReminders;
       await _cleanupExpiredDeletedRemindersLocked();
       final previousHealth = _healthCheckStatus;
       await _refreshHealthCheckLocked(notify: false);
@@ -194,12 +195,33 @@ class ReminderCoordinator extends ChangeNotifier {
       if (!dueChanged) {
         await _reloadTimeline();
       }
-      if (healthChanged || dueChanged) {
-        notifyListeners();
-      } else {
+      final timelineChanged = !_timelineStatesEqual(
+        previousTimeline,
+        _timelineReminders,
+      );
+      if (healthChanged || dueChanged || timelineChanged) {
         notifyListeners();
       }
     });
+  }
+
+  static bool _timelineStatesEqual(List<Reminder> a, List<Reminder> b) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      final left = a[i];
+      final right = b[i];
+      if (left.id != right.id ||
+          left.state != right.state ||
+          left.updatedAt != right.updatedAt ||
+          left.missedCount != right.missedCount ||
+          left.nagsSentCount != right.nagsSentCount ||
+          left.alarmRinging != right.alarmRinging) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Updates global [QuietHoursConfig] and persists it in SQLite.

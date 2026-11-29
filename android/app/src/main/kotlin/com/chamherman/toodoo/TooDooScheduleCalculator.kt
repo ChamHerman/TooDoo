@@ -5,7 +5,7 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
-/** Progression result for coalesced Fixed Clock occurrences. */
+/** Progression result for coalesced Fixed Clock occurrences and Quiet Hours skips. */
 data class NativeSlotProgression(
     val missedCount: Int,
     val issuedCount: Int,
@@ -35,6 +35,7 @@ object TooDooScheduleCalculator {
         return alignedMillis
     }
 
+    /** Advances Fixed Clock slots past [nowMillis] (or skips Quiet Hours windows when provided). */
     fun advanceCoalescedSlots(
         startSlotMillis: Long,
         rule: NativeScheduleRuleRow,
@@ -44,7 +45,7 @@ object TooDooScheduleCalculator {
         quietHours: NativeQuietHoursConfig? = null,
         zoneId: ZoneId = ZoneId.systemDefault(),
     ): NativeSlotProgression {
-        if (rule.anchorMode != "fixed_clock") {
+        if (rule.anchorMode != TooDooStorageKeys.ANCHOR_FIXED_CLOCK) {
             return NativeSlotProgression(initialMissed, initialIssued, null)
         }
         var cursor = startSlotMillis
@@ -69,17 +70,43 @@ object TooDooScheduleCalculator {
         return NativeSlotProgression(missed, issued, nextFuture)
     }
 
+    /** Steps across Quiet Hours windows for both `fixed_clock` and `after_completion` skips. */
+    fun advancePastQuietHours(
+        startSlotMillis: Long,
+        rule: NativeScheduleRuleRow,
+        initialIssued: Int,
+        nowMillis: Long,
+        quietHours: NativeQuietHoursConfig,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): NativeSlotProgression {
+        var cursor = startSlotMillis
+        var issued = initialIssued
+        var nextAwake: Long? = null
+
+        while (true) {
+            val candidate = computeNextTrigger(cursor, rule, issued, zoneId) ?: break
+            if (candidate <= nowMillis || quietHours.isActiveAt(candidate, zoneId)) {
+                issued += 1
+                cursor = candidate
+                continue
+            }
+            nextAwake = candidate
+            break
+        }
+        return NativeSlotProgression(missedCount = 0, issuedCount = issued, nextFutureMillis = nextAwake)
+    }
+
     private fun stepInterval(base: ZonedDateTime, value: Int, unit: String): ZonedDateTime =
         when (unit) {
             "minutes" -> base.plusMinutes(value.toLong())
             "hours" -> base.plusHours(value.toLong())
-            "days" -> base.plusDays(value.toLong())
-            "weeks" -> base.plusWeeks(value.toLong())
+            "days" -> base.plusDays(value.toLong()).withSecond(0).withNano(0)
+            "weeks" -> base.plusWeeks(value.toLong()).withSecond(0).withNano(0)
             "months" -> {
                 val target = base.plusMonths(value.toLong())
                 val maxDay = YearMonth.of(target.year, target.monthValue).lengthOfMonth()
                 val clampedDay = minOf(base.dayOfMonth, maxDay)
-                target.withDayOfMonth(clampedDay)
+                target.withDayOfMonth(clampedDay).withSecond(0).withNano(0)
             }
             else -> base.plusMinutes(value.toLong())
         }

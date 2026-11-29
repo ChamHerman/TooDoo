@@ -256,6 +256,35 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('EDIT REMINDER'), findsNothing);
       expect(find.byKey(const Key('unified_alarm_queue_card')), findsOneWidget);
+
+      // Simulate native background SQLite transition (Scheduled -> Due) -> runPeriodicMaintenance syncs timeline cleanly.
+      final futureBg = await coordinator.createOneShotReminder(
+        OneShotReminderInput(
+          title: 'Native background transition',
+          triggerAt: DateTime(2026, 11, 29, 10, 45),
+        ),
+      );
+      await db.update(
+        'reminders',
+        {
+          'state': ReminderState.due.storageKey,
+          'missed_count': 1,
+          'updated_at': DateTime(2026, 11, 29, 10, 45).millisecondsSinceEpoch,
+        },
+        where: 'id = ?',
+        whereArgs: [futureBg.id],
+      );
+      var maintenanceNotifications = 0;
+      void countListener() => maintenanceNotifications += 1;
+      coordinator.addListener(countListener);
+      await coordinator.runPeriodicMaintenance();
+      expect(coordinator.dueReminders.any((r) => r.id == futureBg.id), isTrue);
+      expect(maintenanceNotifications, 1);
+
+      // No-op maintenance tick when nothing changed does not spam listeners.
+      await coordinator.runPeriodicMaintenance();
+      expect(maintenanceNotifications, 1);
+      coordinator.removeListener(countListener);
     },
   );
 }

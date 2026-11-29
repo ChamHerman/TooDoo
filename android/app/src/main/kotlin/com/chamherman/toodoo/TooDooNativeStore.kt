@@ -12,6 +12,7 @@ import java.util.UUID
 
 /** Injectable millisecond clock shared across native Android receivers and scheduling logic. */
 object TooDooClockProvider {
+    @Volatile
     var nowMillisOverride: (() -> Long)? = null
 
     fun nowMillis(): Long = nowMillisOverride?.invoke() ?: System.currentTimeMillis()
@@ -44,10 +45,10 @@ data class NativeReminderRow(
 ) {
     val nextTriggerAtMillis: Long
         get() {
-            if (state == "snoozed" && snoozedUntilMillis != null) {
+            if (state == TooDooStorageKeys.STATE_SNOOZED && snoozedUntilMillis != null) {
                 return snoozedUntilMillis
             }
-            if (state == "due") {
+            if (state == TooDooStorageKeys.STATE_DUE) {
                 if (nextOccurrenceAtMillis != null && nextNagAtMillis != null) {
                     return minOf(nextOccurrenceAtMillis, nextNagAtMillis)
                 }
@@ -76,8 +77,8 @@ data class NativeQuietHoursConfig(
     val enabled: Boolean = false,
     val startMinutes: Int = 23 * 60,
     val endMinutes: Int = 7 * 60 + 30,
-    val alarmBehavior: String = "downgrade_to_silent",
-    val normalAndNagBehavior: String = "post_silently_and_pause_nags",
+    val alarmBehavior: String = TooDooStorageKeys.QUIET_ALARM_DOWNGRADE,
+    val normalAndNagBehavior: String = TooDooStorageKeys.QUIET_NORMAL_POST_SILENT_PAUSE,
 ) {
     fun isActiveAt(epochMillis: Long, zoneId: ZoneId = ZoneId.systemDefault()): Boolean {
         if (!enabled || startMinutes == endMinutes) {
@@ -139,6 +140,20 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
         db.close()
     }
 
+    fun <T> runInTransaction(block: () -> T): T {
+        if (db.inTransaction()) {
+            return block()
+        }
+        db.beginTransaction()
+        return try {
+            val result = block()
+            db.setTransactionSuccessful()
+            result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun loadReminder(reminderId: String): NativeReminderRow? {
         db.rawQuery(
             "SELECT * FROM reminders WHERE id = ? LIMIT 1",
@@ -171,8 +186,7 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
     }
 
     fun upsertReminder(row: NativeReminderRow, scheduleRule: NativeScheduleRuleRow? = null) {
-        db.beginTransaction()
-        try {
+        runInTransaction {
             val values = ContentValues().apply {
                 put("id", row.id)
                 put("title", row.title)
@@ -197,30 +211,14 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
                 put("created_at", row.createdAtMillis)
                 put("updated_at", row.updatedAtMillis)
             }
-            val updated = db.update("reminders", values, "id = ?", arrayOf(row.id))
-            if (updated == 0) {
-                db.insertOrThrow("reminders", null, values)
-            }
+            updateOrInsert("reminders", values, "id = ?", row.id)
             if (scheduleRule != null) {
-                upsertScheduleRuleLocked(scheduleRule)
+                upsertScheduleRule(scheduleRule)
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
     fun upsertScheduleRule(rule: NativeScheduleRuleRow) {
-        db.beginTransaction()
-        try {
-            upsertScheduleRuleLocked(rule)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-    }
-
-    private fun upsertScheduleRuleLocked(rule: NativeScheduleRuleRow) {
         val values = ContentValues().apply {
             put("reminder_id", rule.reminderId)
             put("interval_value", rule.intervalValue)
@@ -233,15 +231,7 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
             putNullableInt("max_occurrences", rule.maxOccurrences)
             put("issued_occurrences", rule.issuedOccurrences)
         }
-        val updated = db.update(
-            "schedule_rules",
-            values,
-            "reminder_id = ?",
-            arrayOf(rule.reminderId),
-        )
-        if (updated == 0) {
-            db.insertOrThrow("schedule_rules", null, values)
-        }
+        updateOrInsert("schedule_rules", values, "reminder_id = ?", rule.reminderId)
     }
 
     fun findOpenOccurrence(reminderId: String): NativeOccurrenceRow? {
@@ -262,6 +252,29 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
         }
     }
 
+    fun listOccurrences(reminderId: String): List<NativeOccurrenceRow> {
+        val result = mutableListOf<NativeOccurrenceRow>()
+        db.rawQuery(
+            "SELECT * FROM occurrences WHERE reminder_id = ? ORDER BY fired_at ASC",
+            arrayOf(reminderId),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(
+                    NativeOccurrenceRow(
+                        id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
+                        reminderId = cursor.getString(cursor.getColumnIndexOrThrow("reminder_id")),
+                        scheduledForMillis = cursor.getLong(cursor.getColumnIndexOrThrow("scheduled_for")),
+                        firedAtMillis = cursor.getLong(cursor.getColumnIndexOrThrow("fired_at")),
+                        resolvedAtMillis = cursor.nullableLong("resolved_at"),
+                        resolution = cursor.nullableString("resolution"),
+                        missedCount = cursor.getInt(cursor.getColumnIndexOrThrow("missed_count")),
+                    ),
+                )
+            }
+        }
+        return result
+    }
+
     fun upsertOccurrence(occ: NativeOccurrenceRow) {
         val values = ContentValues().apply {
             put("id", occ.id)
@@ -272,13 +285,15 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
             put("resolution", occ.resolution)
             put("missed_count", occ.missedCount)
         }
-        val updated = db.update("occurrences", values, "id = ?", arrayOf(occ.id))
-        if (updated == 0) {
-            db.insertOrThrow("occurrences", null, values)
-        }
+        updateOrInsert("occurrences", values, "id = ?", occ.id)
     }
 
-    fun recordOccurrenceFired(reminderId: String, scheduledForMillis: Long, firedAtMillis: Long, missedCount: Int) {
+    fun recordOccurrenceFired(
+        reminderId: String,
+        scheduledForMillis: Long,
+        firedAtMillis: Long,
+        missedCount: Int,
+    ) {
         upsertOccurrence(
             NativeOccurrenceRow(
                 id = UUID.randomUUID().toString(),
@@ -339,7 +354,7 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
         val values = ContentValues().apply {
             put("id", 1)
             put("palette", "muted_amber")
-            put("default_alert_mode", "normal")
+            put("default_alert_mode", TooDooStorageKeys.ALERT_NORMAL)
             put("default_sticky_normal", 0)
             put("default_sticky_alarm", 0)
             put("default_follow_up_nag_max_count", 10)
@@ -348,6 +363,18 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
             put("mask_lock_screen", if (maskLockScreen) 1 else 0)
         }
         db.insertWithOnConflict("app_preferences", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun updateOrInsert(
+        table: String,
+        values: ContentValues,
+        whereClause: String,
+        key: String,
+    ) {
+        val updated = db.update(table, values, whereClause, arrayOf(key))
+        if (updated == 0) {
+            db.insertOrThrow(table, null, values)
+        }
     }
 
     private fun hasTable(name: String): Boolean {
@@ -370,7 +397,7 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
         scheduledAtMillis = c.getLong(c.getColumnIndexOrThrow("scheduled_at")),
         nextOccurrenceAtMillis = c.nullableLong("next_occurrence_at"),
         snoozedUntilMillis = c.nullableLong("snoozed_until"),
-        timezoneAnchor = c.nullableString("timezone_anchor") ?: "wall_clock",
+        timezoneAnchor = c.nullableString("timezone_anchor") ?: TooDooStorageKeys.TZ_WALL_CLOCK,
         utcOffsetMinutes = c.nullableInt("utc_offset_minutes") ?: 0,
         missedCount = c.nullableInt("missed_count") ?: 0,
         followUpNagMinutes = c.nullableInt("follow_up_nag_minutes"),
@@ -443,6 +470,9 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
                 """.trimIndent(),
             )
             db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_reminders_state_scheduled ON reminders (state, scheduled_at)",
+            )
+            db.execSQL(
                 """
                 CREATE TABLE IF NOT EXISTS schedule_rules (
                     reminder_id TEXT PRIMARY KEY,
@@ -472,6 +502,9 @@ class TooDooNativeStore private constructor(private val db: SQLiteDatabase) : Cl
                     FOREIGN KEY (reminder_id) REFERENCES reminders(id) ON DELETE CASCADE
                 )
                 """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_occurrences_reminder ON occurrences (reminder_id, fired_at)",
             )
             db.execSQL(
                 """
