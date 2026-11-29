@@ -32,18 +32,28 @@ class ReminderCoordinator extends ChangeNotifier {
     required SqliteReminderRepository repository,
     required Clock clock,
     required PlatformBridge platformBridge,
-  }) : this._internal(repository, clock, platformBridge);
+    SecureStorage? secureStorage,
+  }) : this._internal(
+         repository,
+         clock,
+         platformBridge,
+         secureStorage ?? MemorySecureStorage(),
+       );
 
   ReminderCoordinator._internal(
     this._repository,
     this._clock,
     this._platformBridge,
+    this._secureStorage,
   );
 
   final SqliteReminderRepository _repository;
   final Clock _clock;
   final PlatformBridge _platformBridge;
+  final SecureStorage _secureStorage;
   final BackupService _backupService = const BackupService();
+
+  SecureStorage get secureStorage => _secureStorage;
 
   List<Reminder> _timelineReminders = const [];
   QuietHoursConfig _quietHours = const QuietHoursConfig();

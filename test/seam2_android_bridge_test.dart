@@ -9,6 +9,7 @@ import 'package:toodoo/src/data/reminder_repository.dart';
 import 'package:toodoo/src/domain/platform_contracts.dart';
 import 'package:toodoo/src/domain/reminder.dart';
 import 'package:toodoo/src/platform/method_channel_platform_bridge.dart';
+import 'package:toodoo/src/platform/method_channel_secure_storage.dart';
 import 'package:toodoo/src/ui/health_check_banner.dart';
 
 void main() {
@@ -427,6 +428,60 @@ void main() {
       expect(find.byKey(const Key('health_check_oem_guidance')), findsNothing);
     },
   );
+
+  test('MethodChannelSecureStorage serializes write/read/delete/deleteAll over secure_storage channel', () async {
+    final calls = <MethodCall>[];
+    final backing = <String, String>{};
+    const secureChannel = MethodChannel('com.chamherman.toodoo/secure_storage');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(secureChannel, (call) async {
+          calls.add(call);
+          final args = Map<String, Object?>.from(
+            (call.arguments as Map?) ?? const <String, Object?>{},
+          );
+          switch (call.method) {
+            case 'writeSecret':
+              backing[args['key']! as String] = args['value']! as String;
+              return null;
+            case 'readSecret':
+              return backing[args['key']! as String];
+            case 'deleteSecret':
+              backing.remove(args['key']! as String);
+              return null;
+            case 'deleteAllSecrets':
+              backing.clear();
+              return null;
+            default:
+              return null;
+          }
+        });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(secureChannel, null);
+    });
+
+    final storage = MethodChannelSecureStorage(channel: secureChannel);
+    await storage.writeSecret('byok_api_key', 'sk-test-keystore');
+    expect(await storage.readSecret('byok_api_key'), 'sk-test-keystore');
+
+    await storage.writeSecret('second_key', 'tok-2');
+    await storage.deleteSecret('byok_api_key');
+    expect(await storage.readSecret('byok_api_key'), isNull);
+    expect(await storage.readSecret('second_key'), 'tok-2');
+
+    await storage.deleteAllSecrets();
+    expect(await storage.readSecret('second_key'), isNull);
+    expect(calls.map((c) => c.method).toList(), [
+      'writeSecret',
+      'readSecret',
+      'writeSecret',
+      'deleteSecret',
+      'readSecret',
+      'readSecret',
+      'deleteAllSecrets',
+      'readSecret',
+    ]);
+  });
 }
 
 class _MutableClock implements Clock {

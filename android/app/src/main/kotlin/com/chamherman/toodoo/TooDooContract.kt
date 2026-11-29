@@ -29,6 +29,7 @@ object TooDooStorageKeys {
 /** Shared platform channel, notification, and Intent constants for TooDoo Android. */
 object TooDooContract {
     const val CHANNEL_NAME = "com.chamherman.toodoo/platform"
+    const val SECURE_STORAGE_CHANNEL_NAME = "com.chamherman.toodoo/secure_storage"
 
     const val CHANNEL_NORMAL = "toodoo_normal"
     const val CHANNEL_NORMAL_VIBRATE = "toodoo_normal_vibrate"

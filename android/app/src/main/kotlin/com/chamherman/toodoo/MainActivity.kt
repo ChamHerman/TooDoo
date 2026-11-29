@@ -19,6 +19,10 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    private val secureStorageHandler by lazy {
+        TooDooSecureStorageChannelHandler(KeystoreSecureStorage(this))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureLowGlareEdgeToEdge()
@@ -33,12 +37,16 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, TooDooContract.CHANNEL_NAME)
-        channelHandler.attachChannel(channel)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        channelHandler.attachChannel(MethodChannel(messenger, TooDooContract.CHANNEL_NAME))
+        secureStorageHandler.attachChannel(
+            MethodChannel(messenger, TooDooContract.SECURE_STORAGE_CHANNEL_NAME),
+        )
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         channelHandler.detachChannel()
+        secureStorageHandler.detachChannel()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
