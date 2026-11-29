@@ -16,31 +16,53 @@ class SqliteReminderRepository {
   /// Inserts or updates [reminder] and its optional [ScheduleRule] in SQLite
   /// without triggering `ON DELETE CASCADE` on child `occurrences` rows.
   Future<void> save(Reminder reminder) async {
+    await _db.transaction((txn) => _upsertInTransaction(txn, reminder));
+  }
+
+  /// Atomically persists a validated batch of [Reminder] and [Occurrence] rows
+  /// inside one SQLite transaction.
+  Future<void> saveAssistantBatch({
+    required List<Reminder> reminders,
+    List<Occurrence> occurrences = const [],
+  }) async {
     await _db.transaction((txn) async {
-      final map = reminder.toSqlMap();
-      final updatedCount = await txn.update(
-        'reminders',
-        map,
-        where: 'id = ?',
-        whereArgs: [reminder.id],
-      );
-      if (updatedCount == 0) {
-        await txn.insert('reminders', map);
+      for (final reminder in reminders) {
+        await _upsertInTransaction(txn, reminder);
       }
-      if (reminder.scheduleRule != null) {
+      for (final occurrence in occurrences) {
         await txn.insert(
-          'schedule_rules',
-          reminder.scheduleRule!.toSqlMap(reminder.id),
+          'occurrences',
+          occurrence.toSqlMap(),
           conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-      } else {
-        await txn.delete(
-          'schedule_rules',
-          where: 'reminder_id = ?',
-          whereArgs: [reminder.id],
         );
       }
     });
+  }
+
+  Future<void> _upsertInTransaction(Transaction txn, Reminder reminder) async {
+    final map = reminder.toSqlMap();
+    final updatedCount = await txn.update(
+      'reminders',
+      map,
+      where: 'id = ?',
+      whereArgs: [reminder.id],
+    );
+    if (updatedCount == 0) {
+      await txn.insert('reminders', map);
+    }
+    if (reminder.scheduleRule != null) {
+      await txn.insert(
+        'schedule_rules',
+        reminder.scheduleRule!.toSqlMap(reminder.id),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } else {
+      await txn.delete(
+        'schedule_rules',
+        where: 'reminder_id = ?',
+        whereArgs: [reminder.id],
+      );
+    }
   }
 
   /// Fetches a single [Reminder] (with [ScheduleRule] if recurring) by [id].

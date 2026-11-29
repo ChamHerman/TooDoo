@@ -211,7 +211,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
     if (result.existingToEdit != null) {
-      await _openQuickCreate(context, existing: result.existingToEdit);
+      await _openQuickCreate(
+        context,
+        existing: result.existingToEdit,
+        initialDraft: result.draftToEdit,
+      );
       return;
     }
     if (result.draftToEdit != null) {

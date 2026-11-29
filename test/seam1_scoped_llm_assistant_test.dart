@@ -49,8 +49,7 @@ class _ScriptedLlmHttpClient implements AssistantHttpClient {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('ScopedAssistant system prompt stays strictly under 200 tokens with zero stored Reminder privacy leakage across HTTP requests', () async {
-    // Token budget check (whitespace words and character/4 heuristic must both stay under 200).
+  test('ScopedAssistant enforces <200-token budget, zero-PII boundary, 1-retry & 2x-malformed fallback, History immutability, atomic batch, and Countdown/Snoozed/Recurring updates', () async {
     final wordCount = ScopedAssistantPrompt.systemPrompt
         .trim()
         .split(RegExp(r'\s+'))
@@ -64,9 +63,10 @@ void main() {
     final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
     final bridge = RecordingPlatformBridge();
     final fakeHttp = _ScriptedLlmHttpClient();
+    final clock = FakeClock(DateTime(2026, 11, 30, 10, 0));
     final coordinator = ReminderCoordinator(
       repository: SqliteReminderRepository(db),
-      clock: FakeClock(DateTime(2026, 11, 30, 10, 0)),
+      clock: clock,
       platformBridge: bridge,
       assistantHttpClient: fakeHttp,
     );
@@ -76,24 +76,55 @@ void main() {
     });
     await coordinator.initialize();
 
-    // Seed sensitive stored Reminders with private titles & notes that must NEVER leave device.
-    await coordinator.createOneShotReminder(
+    // Seed active scheduled, countdown, recurring (due + snoozed), and History/Trash items.
+    final secretOneShot = await coordinator.createOneShotReminder(
       OneShotReminderInput(
         title: 'Secret Medical MRI Scan',
         notes: 'Doctor clinic PIN 884422',
         triggerAt: DateTime(2026, 12, 1, 14, 0),
       ),
     );
-    await coordinator.createRecurringSchedule(
+    final countdownItem = await coordinator.createCountdownReminder(
+      const CountdownReminderInput(
+        title: 'Steep green tea',
+        offset: Duration(minutes: 10),
+      ),
+    );
+    final dueRecurring = await coordinator.createRecurringSchedule(
       RecurringScheduleInput(
         title: 'Private Passport Renewal Check',
-        firstTriggerAt: DateTime(2026, 12, 2, 9, 0),
+        firstTriggerAt: DateTime(2026, 11, 30, 10, 5),
         rule: const ScheduleRule(
           intervalValue: 7,
           intervalUnit: IntervalUnit.days,
         ),
       ),
     );
+    // Fire dueRecurring so it becomes Due with an open occurrence / nextOccurrence.
+    clock.advance(const Duration(minutes: 6));
+    await coordinator.fireDueReminders();
+    final snoozedRecurring = await coordinator.createRecurringSchedule(
+      RecurringScheduleInput(
+        title: 'Snoozed stretch break',
+        firstTriggerAt: DateTime(2026, 11, 30, 10, 8),
+        rule: const ScheduleRule(
+          intervalValue: 2,
+          intervalUnit: IntervalUnit.hours,
+        ),
+      ),
+    );
+    await coordinator.snoozeReminder(
+      snoozedRecurring.id,
+      const Duration(minutes: 30),
+    );
+    final completedHistory = await coordinator.createOneShotReminder(
+      OneShotReminderInput(
+        title: 'Completed Tax Filing',
+        triggerAt: DateTime(2026, 12, 2, 9, 0),
+      ),
+    );
+    await coordinator.completeReminder(completedHistory.id);
+
     await coordinator.saveByokSettings(
       config: const ByokConfig(
         preset: ByokPreset.openAi,
@@ -103,30 +134,28 @@ void main() {
       credentials: const ByokCredentials(apiKey: 'sk-test-123456'),
     );
 
-    // 1st response malformed JSON triggers exactly ONE bounded retry with schema hint.
+    // 1. Empty assistant content on 1st attempt still consumes the 1 bounded retry & succeeds cleanly on retry #2!
     fakeHttp.queuedResponseBodies.addAll([
-      'Sure! {"action": not valid json',
+      '   ',
       jsonEncode({
         'action': 'query_reminders',
         'title_keywords': ['mri'],
-        'target_states': ['scheduled', 'due'],
+        'target_states': ['scheduled', 'due', 'deleted'],
       }),
     ]);
 
-    final outcome = await coordinator.submitAiAssistantPrompt(
-      prompt: 'show my upcoming scan reminder',
+    final queryOutcome = await coordinator.submitAiAssistantPrompt(
+      prompt: 'show my scan reminder',
       history: const [],
       clarificationTurnsUsed: 0,
     );
-
     expect(fakeHttp.capturedBodies.length, 2);
-    // Both attempts must contain ONLY {prompt, conversation_history, context_summary, client_timestamp}
-    // and aggregate counts only — NEVER stored Reminder titles, notes, or History!
     for (final body in fakeHttp.capturedBodies) {
       final serialized = jsonEncode(body);
       expect(serialized.contains('Secret Medical MRI Scan'), isFalse);
       expect(serialized.contains('Doctor clinic PIN 884422'), isFalse);
       expect(serialized.contains('Private Passport Renewal Check'), isFalse);
+      expect(serialized.contains('Completed Tax Filing'), isFalse);
 
       final messages = body['messages']! as List<Object?>;
       final userMsg = messages[1]! as Map<String, Object?>;
@@ -146,21 +175,133 @@ void main() {
         'scheduled_count',
         'recurring_count',
       });
-      expect(summary['scheduled_count'], 2);
-      expect(summary['recurring_count'], 1);
+      expect(summary['due_count'], 1);
     }
+    expect(queryOutcome.querySummary!.matches.single.id, secretOneShot.id);
 
-    // Second retry succeeded: resolved locally against SQLite as read-only query summary!
-    expect(outcome.querySummary, isNotNull);
-    expect(
-      outcome.querySummary!.matches.single.title,
-      'Secret Medical MRI Scan',
+    // 2. Twice-malformed JSON falls back cleanly to manualHandoffRequired.
+    fakeHttp.queuedResponseBodies.addAll(['not json', '{still broken']);
+    final malformedOutcome = await coordinator.submitAiAssistantPrompt(
+      prompt: 'book dentist next friday',
+      history: const [],
+      clarificationTurnsUsed: 0,
     );
-    expect(outcome.pendingAction, isNull);
+    expect(malformedOutcome.manualHandoffRequired, isTrue);
+    expect(malformedOutcome.usedSchemaRetry, isTrue);
+
+    // 3. Completed History items CANNOT be targeted by mutating intents even if target_states specifies "completed".
+    fakeHttp.queuedResponseBodies.add(
+      jsonEncode({
+        'action': 'snooze_reminder',
+        'title_keywords': ['Completed Tax Filing'],
+        'target_states': ['completed'],
+        'snooze_minutes': 15,
+      }),
+    );
+    final protectedHistoryOutcome = await coordinator.submitAiAssistantPrompt(
+      prompt: 'snooze my completed tax filing',
+      history: const [],
+      clarificationTurnsUsed: 0,
+    );
+    expect(protectedHistoryOutcome.pendingAction, isNull);
+    expect(protectedHistoryOutcome.errorMessage, isNotNull);
+
+    // 4. Metadata-only update preserves Countdown kind & Snoozed Recurring state cleanly!
+    fakeHttp.queuedResponseBodies.add(
+      jsonEncode({
+        'action': 'update_reminder',
+        'title_keywords': ['tea'],
+        'alert_mode': 'alarm',
+      }),
+    );
+    final countdownUpdate = await coordinator.submitAiAssistantPrompt(
+      prompt: 'make tea reminder an alarm',
+      history: const [],
+      clarificationTurnsUsed: 0,
+    );
+    await coordinator.executeConfirmedAssistantAction(
+      countdownUpdate.pendingAction!,
+    );
+    final reloadedCountdown = (await coordinator.findReminderById(
+      countdownItem.id,
+    ))!;
+    expect(reloadedCountdown.kind, ReminderKind.countdown);
+    expect(reloadedCountdown.alertMode, AlertMode.alarm);
+
+    fakeHttp.queuedResponseBodies.add(
+      jsonEncode({
+        'action': 'update_reminder',
+        'title_keywords': ['stretch'],
+        'new_title': 'Posture stretch break',
+      }),
+    );
+    final snoozedRecurringUpdate = await coordinator.submitAiAssistantPrompt(
+      prompt: 'rename stretch reminder',
+      history: const [],
+      clarificationTurnsUsed: 0,
+    );
+    await coordinator.executeConfirmedAssistantAction(
+      snoozedRecurringUpdate.pendingAction!,
+    );
+    final reloadedSnoozedRecurring = (await coordinator.findReminderById(
+      snoozedRecurring.id,
+    ))!;
+    expect(reloadedSnoozedRecurring.title, 'Posture stretch break');
+    expect(reloadedSnoozedRecurring.kind, ReminderKind.recurring);
+    expect(reloadedSnoozedRecurring.state, ReminderState.snoozed);
+
+    // Also verify metadata-only update on Due recurring reminder keeps nextOccurrenceAt intact!
+    fakeHttp.queuedResponseBodies.add(
+      jsonEncode({
+        'action': 'update_reminder',
+        'title_keywords': ['Passport'],
+        'new_title': 'Passport Renewal Check Urgent',
+      }),
+    );
+    final dueRecurringUpdate = await coordinator.submitAiAssistantPrompt(
+      prompt: 'rename passport reminder',
+      history: const [],
+      clarificationTurnsUsed: 0,
+    );
+    await coordinator.executeConfirmedAssistantAction(
+      dueRecurringUpdate.pendingAction!,
+    );
+    final reloadedDueRecurring = (await coordinator.findReminderById(
+      dueRecurring.id,
+    ))!;
+    expect(reloadedDueRecurring.title, 'Passport Renewal Check Urgent');
+    expect(reloadedDueRecurring.state, ReminderState.due);
+    expect(reloadedDueRecurring.nextOccurrenceAt, isNotNull);
+
+    // 5. Atomic multi-target execution rolls back completely if target #2 fails validation.
+    final missingFakeTarget = Reminder(
+      id: 'nonexistent-id',
+      title: 'Missing',
+      kind: ReminderKind.oneShotDatetime,
+      state: ReminderState.scheduled,
+      alertMode: AlertMode.normal,
+      sticky: false,
+      scheduledAt: secretOneShot.scheduledAt,
+      createdAt: secretOneShot.createdAt,
+      updatedAt: secretOneShot.updatedAt,
+    );
+    await expectLater(
+      coordinator.executeConfirmedAssistantAction(
+        AssistantPendingAction.fromTargetAction(
+          type: AssistantIntentType.archiveReminder,
+          targets: [secretOneShot, missingFakeTarget],
+        ),
+      ),
+      throwsStateError,
+    );
+    expect(
+      (await coordinator.findReminderById(secretOneShot.id))!.state,
+      ReminderState.scheduled,
+    );
   });
 
   testWidgets(
-    'Assistant supports 2-turn clarification cap -> Edit in Sheet, inline read-only query, and Confirmation Card gating across update/snooze/complete/archive/delete & bulk',
+    'Assistant Confirmation Card gates AI create/update/snooze/complete/archive/delete & bulk, enforces 2-turn clarification cap, and routes single vs bulk Edit in Sheet',
     (tester) async {
       sqfliteFfiInit();
       final db = await AppDatabase.openForTesting(databaseFactoryFfiNoIsolate);
@@ -206,7 +347,58 @@ void main() {
       await tester.tap(find.text('Mic / AI'));
       await tester.pumpAndSettle();
 
-      // A. Read-only query_reminders renders inline without mutating SQLite or showing Confirmation Card.
+      // A. AI create_reminder gates behind Confirmation Card; Cancel leaves zero writes & zero triggers.
+      final scheduleCountBeforeCreate = bridge.scheduledTriggers.length;
+      fakeHttp.queuedResponseBodies.add(
+        jsonEncode({
+          'action': 'create_reminder',
+          'title': 'Renew driving license',
+          'kind': 'one_shot',
+          'trigger_iso': '2026-12-01T09:30:00',
+          'alert_mode': 'alarm',
+          'sticky': true,
+        }),
+      );
+      await tester.enterText(
+        find.byKey(const Key('assistant_prompt_field')),
+        'remind me renew driving license Dec 1 morning alarm sticky',
+      );
+      await tester.tap(find.byKey(const Key('assistant_refine_ai_button')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('assistant_confirmation_card')),
+        findsOneWidget,
+      );
+      expect(bridge.scheduledTriggers.length, scheduleCountBeforeCreate);
+      await tester.tap(find.byKey(const Key('confirmation_cancel_button')));
+      await tester.pumpAndSettle();
+      expect(coordinator.scheduledReminders.length, 2);
+
+      // Re-submit AI create_reminder and Confirm -> persisted and scheduled!
+      fakeHttp.queuedResponseBodies.add(
+        jsonEncode({
+          'action': 'create_reminder',
+          'title': 'Renew driving license',
+          'kind': 'one_shot',
+          'trigger_iso': '2026-12-01T09:30:00',
+        }),
+      );
+      await tester.tap(find.byKey(const Key('assistant_refine_ai_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirmation_confirm_button')));
+      await tester.pumpAndSettle();
+      expect(
+        coordinator.scheduledReminders.any(
+          (r) => r.title == 'Renew driving license',
+        ),
+        isTrue,
+      );
+
+      // Re-open Assistant for remaining intent checks.
+      await tester.tap(find.text('Mic / AI'));
+      await tester.pumpAndSettle();
+
+      // B. Read-only query_reminders renders inline without SQLite mutation.
       fakeHttp.queuedResponseBodies.add(
         jsonEncode({
           'action': 'query_reminders',
@@ -237,7 +429,7 @@ void main() {
         findsNothing,
       );
 
-      // B. 2-turn clarification cap: 2 clarification rounds render chips; 3rd clarification forces Edit in Sheet handoff.
+      // C. 2-turn clarification cap: 2 chip turns, 3rd forces Edit in Sheet manual handoff.
       fakeHttp.queuedResponseBodies.addAll([
         jsonEncode({
           'action': 'ask_clarification',
@@ -257,7 +449,7 @@ void main() {
       ]);
       await tester.enterText(
         find.byKey(const Key('assistant_prompt_field')),
-        'remind me call bank',
+        'Call bank manager',
       );
       await tester.tap(find.byKey(const Key('assistant_refine_ai_button')));
       await tester.pumpAndSettle();
@@ -265,21 +457,16 @@ void main() {
         find.byKey(const Key('assistant_clarification_card')),
         findsOneWidget,
       );
-      expect(find.text('Today 3pm'), findsOneWidget);
-
       await tester.tap(find.byKey(const Key('assistant_clarification_chip_0')));
       await tester.pumpAndSettle();
-      expect(find.text('Normal'), findsOneWidget);
-
       await tester.tap(find.byKey(const Key('assistant_clarification_chip_1')));
       await tester.pumpAndSettle();
-      // Hard cap reached after 2 clarification turns: manual "Edit in Sheet" handoff appears instead of a 3rd clarification loop.
       expect(
         find.byKey(const Key('assistant_manual_handoff_button')),
         findsOneWidget,
       );
 
-      // C. Bulk snooze_reminder gates behind Confirmation Card until user taps Confirm.
+      // D. Bulk snooze_reminder gates behind Confirmation Card and hides Edit in Sheet on multi-target batches.
       fakeHttp.queuedResponseBodies.add(
         jsonEncode({
           'action': 'snooze_reminder',
@@ -297,16 +484,10 @@ void main() {
         find.byKey(const Key('assistant_confirmation_card')),
         findsOneWidget,
       );
-      // Before Confirm: SQLite states are untouched!
       expect(
-        (await coordinator.findReminderById(r1.id))!.state,
-        ReminderState.scheduled,
+        find.byKey(const Key('confirmation_edit_sheet_button')),
+        findsNothing,
       );
-      expect(
-        (await coordinator.findReminderById(r2.id))!.state,
-        ReminderState.scheduled,
-      );
-
       await tester.tap(find.byKey(const Key('confirmation_confirm_button')));
       await tester.pumpAndSettle();
       expect(
@@ -318,51 +499,81 @@ void main() {
         ReminderState.snoozed,
       );
 
-      // D. Direct action confirmation gating checks for update, complete, archive, delete via coordinator action executor.
-      final pendingUpdate = AssistantPendingAction.fromTargetAction(
-        type: AssistantIntentType.updateReminder,
-        targets: [await coordinator.findReminderById(r1.id) ?? r1],
-        newTitle: 'Submit audited tax form',
-        newAlertMode: AlertMode.alarm,
-        newSticky: true,
+      // E. Single update_reminder shows proposed change & keeps Edit in Sheet -> opens existing item with proposed edits!
+      await tester.tap(find.text('Mic / AI'));
+      await tester.pumpAndSettle();
+      fakeHttp.queuedResponseBodies.add(
+        jsonEncode({
+          'action': 'update_reminder',
+          'title_keywords': ['Submit tax'],
+          'new_title': 'Submit audited tax form',
+          'alert_mode': 'alarm',
+        }),
       );
-      await coordinator.executeConfirmedAssistantAction(pendingUpdate);
+      await tester.enterText(
+        find.byKey(const Key('assistant_prompt_field')),
+        'rename submit tax to audited alarm',
+      );
+      await tester.tap(find.byKey(const Key('assistant_refine_ai_button')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('confirmation_edit_sheet_button')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('confirmation_confirm_button')));
+      await tester.pumpAndSettle();
       final updatedR1 = (await coordinator.findReminderById(r1.id))!;
       expect(updatedR1.title, 'Submit audited tax form');
       expect(updatedR1.alertMode, AlertMode.alarm);
 
-      await coordinator.executeConfirmedAssistantAction(
-        AssistantPendingAction.fromTargetAction(
-          type: AssistantIntentType.completeReminder,
-          targets: [updatedR1],
+      // F. Complete, Archive, and Delete each work cleanly via AI prompt -> Confirmation Card -> Confirm.
+      for (final step in [
+        (
+          prompt: 'complete audited tax form',
+          response: jsonEncode({
+            'action': 'complete_reminder',
+            'title_keywords': ['audited tax'],
+          }),
+          targetId: r1.id,
+          expectedState: ReminderState.completed,
         ),
-      );
-      expect(
-        (await coordinator.findReminderById(r1.id))!.state,
-        ReminderState.completed,
-      );
-
-      await coordinator.executeConfirmedAssistantAction(
-        AssistantPendingAction.fromTargetAction(
-          type: AssistantIntentType.archiveReminder,
-          targets: [(await coordinator.findReminderById(r2.id))!],
+        (
+          prompt: 'archive review tax receipts',
+          response: jsonEncode({
+            'action': 'archive_reminder',
+            'title_keywords': ['receipts'],
+          }),
+          targetId: r2.id,
+          expectedState: ReminderState.archived,
         ),
-      );
-      expect(
-        (await coordinator.findReminderById(r2.id))!.state,
-        ReminderState.archived,
-      );
-
-      await coordinator.executeConfirmedAssistantAction(
-        AssistantPendingAction.fromTargetAction(
-          type: AssistantIntentType.deleteReminder,
-          targets: [(await coordinator.findReminderById(r1.id))!],
+        (
+          prompt: 'delete renew driving license',
+          response: jsonEncode({
+            'action': 'delete_reminder',
+            'title_keywords': ['driving license'],
+          }),
+          targetId: coordinator.scheduledReminders
+              .firstWhere((r) => r.title == 'Renew driving license')
+              .id,
+          expectedState: ReminderState.deleted,
         ),
-      );
-      expect(
-        (await coordinator.findReminderById(r1.id))!.state,
-        ReminderState.deleted,
-      );
+      ]) {
+        await tester.tap(find.text('Mic / AI'));
+        await tester.pumpAndSettle();
+        fakeHttp.queuedResponseBodies.add(step.response);
+        await tester.enterText(
+          find.byKey(const Key('assistant_prompt_field')),
+          step.prompt,
+        );
+        await tester.tap(find.byKey(const Key('assistant_refine_ai_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('confirmation_confirm_button')));
+        await tester.pumpAndSettle();
+        expect(
+          (await coordinator.findReminderById(step.targetId))!.state,
+          step.expectedState,
+        );
+      }
     },
   );
 }

@@ -88,19 +88,20 @@ abstract final class ScopedAssistantService {
     ];
 
     try {
-      final firstRaw = await _dispatchChatCompletion(
-        httpClient: httpClient,
-        uri: uri,
-        headers: headers,
-        model: byokConfig.model,
-        messages: baseMessages,
-      );
-
-      ParsedLlmIntent parsed;
       var usedRetry = false;
+      ParsedLlmIntent parsed;
+      String? lastRawContent;
+
       try {
+        lastRawContent = await _dispatchChatCompletion(
+          httpClient: httpClient,
+          uri: uri,
+          headers: headers,
+          model: byokConfig.model,
+          messages: baseMessages,
+        );
         parsed = ScopedLlmResponseParser.parse(
-          rawContent: firstRaw,
+          rawContent: lastRawContent,
           sourcePrompt: trimmedPrompt,
           now: now,
           defaults: preferences,
@@ -109,7 +110,8 @@ abstract final class ScopedAssistantService {
         usedRetry = true;
         final retryMessages = <Map<String, Object?>>[
           ...baseMessages,
-          {'role': 'assistant', 'content': firstRaw},
+          if (lastRawContent != null && lastRawContent.trim().isNotEmpty)
+            {'role': 'assistant', 'content': lastRawContent},
           {'role': 'user', 'content': ScopedAssistantPrompt.schemaRetryHint},
         ];
         final secondRaw = await _dispatchChatCompletion(
@@ -195,7 +197,11 @@ abstract final class ScopedAssistantService {
         );
       case AssistantIntentType.queryReminders:
         final filter = parsed.filter ?? const LocalReminderFilter();
-        final matches = filter.resolveMatches(allReminders, now);
+        final matches = filter.resolveMatches(
+          allReminders,
+          now,
+          mutableOnly: false,
+        );
         final summaryLabel = matches.isEmpty
             ? 'No matching Reminders found locally.'
             : 'Found ${matches.length} ${matches.length == 1 ? 'Reminder' : 'Reminders'} locally:';
@@ -212,12 +218,15 @@ abstract final class ScopedAssistantService {
       case AssistantIntentType.archiveReminder:
       case AssistantIntentType.deleteReminder:
         final filter = parsed.filter ?? const LocalReminderFilter();
-        final matches = filter.resolveMatches(allReminders, now);
+        final matches = filter.resolveMatches(
+          allReminders,
+          now,
+          mutableOnly: true,
+        );
         if (matches.isEmpty) {
           return AssistantTurnOutcome(
             usedSchemaRetry: usedRetry,
-            errorMessage:
-                'No local Reminders matched that command. Nothing was changed.',
+            errorMessage: 'No active Scheduled, Due, or Snoozed Reminders matched that command. Nothing was changed.',
           );
         }
         return AssistantTurnOutcome(

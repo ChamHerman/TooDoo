@@ -100,15 +100,33 @@ class LocalReminderFilter {
   final DateTime? startAt;
   final DateTime? endAt;
 
+  static const Set<ReminderState> defaultActiveStates = {
+    ReminderState.due,
+    ReminderState.scheduled,
+    ReminderState.snoozed,
+  };
+
   /// Resolves matching [Reminder] entities exclusively on-device.
-  List<Reminder> resolveMatches(List<Reminder> allReminders, DateTime now) {
-    final effectiveStates = targetStates.isNotEmpty
-        ? targetStates.toSet()
-        : const {
-            ReminderState.due,
-            ReminderState.scheduled,
-            ReminderState.snoozed,
-          };
+  ///
+  /// When [mutableOnly] is `true`, only active Scheduled/Due/Snoozed Reminders can
+  /// be targeted so History (Completed/Archived) and Trash (Deleted) remain immutable.
+  List<Reminder> resolveMatches(
+    List<Reminder> allReminders,
+    DateTime now, {
+    bool mutableOnly = false,
+  }) {
+    final requested = targetStates
+        .where((s) => s != ReminderState.deleted)
+        .toSet();
+    final effectiveStates = mutableOnly
+        ? (requested.isEmpty
+              ? defaultActiveStates
+              : requested.intersection(defaultActiveStates))
+        : (requested.isEmpty ? defaultActiveStates : requested);
+    if (effectiveStates.isEmpty) {
+      return const [];
+    }
+
     final normalizedKeywords = titleKeywords
         .map((k) => k.trim().toLowerCase())
         .where((k) => k.isNotEmpty)
@@ -133,10 +151,7 @@ class LocalReminderFilter {
   }
 
   bool _matchesTimeRange(Reminder reminder, DateTime now) {
-    final anchor =
-        reminder.nextOccurrenceAt ??
-        reminder.snoozedUntil ??
-        reminder.scheduledAt;
+    final anchor = reminder.nextTriggerAt;
     if (startAt != null && anchor.isBefore(startAt!)) {
       return false;
     }
@@ -152,15 +167,15 @@ class LocalReminderFilter {
             anchor.month == now.month &&
             anchor.day == now.day;
       case 'tomorrow':
-        final tomorrow = now.add(const Duration(days: 1));
+        final tomorrow = DateTime(now.year, now.month, now.day + 1);
         return anchor.year == tomorrow.year &&
             anchor.month == tomorrow.month &&
             anchor.day == tomorrow.day;
-      case 'overdue':
+      case 'due':
         return reminder.state == ReminderState.due || anchor.isBefore(now);
       case 'this_week':
         return !anchor.isBefore(DateTime(now.year, now.month, now.day)) &&
-            anchor.isBefore(now.add(const Duration(days: 7)));
+            anchor.isBefore(DateTime(now.year, now.month, now.day + 7));
       default:
         return true;
     }
@@ -252,8 +267,36 @@ class AssistantPendingAction {
 
   bool get isCreate => type == AssistantIntentType.createReminder;
 
+  bool get canEditSingleInSheet =>
+      (isCreate && createDraft != null) || (!isCreate && targets.length == 1);
+
   AssistantPendingAction withCreateDraft(AssistantReminderDraft draft) {
     return AssistantPendingAction.createDraft(draft);
+  }
+
+  /// Builds an [AssistantReminderDraft] pre-populated with AI-proposed edits over
+  /// a single existing Reminder when routing `update_reminder` to QuickCreateSheet.
+  AssistantReminderDraft? toEditOverlayDraft(AppPreferences defaults) {
+    if (isCreate) {
+      return createDraft;
+    }
+    if (targets.length != 1) {
+      return null;
+    }
+    final target = targets.single;
+    return AssistantReminderDraft(
+      title: newTitle ?? target.title,
+      kind: newCountdownOffset != null ? ReminderKind.countdown : target.kind,
+      alertMode: newAlertMode ?? target.alertMode,
+      sticky: newSticky ?? target.sticky,
+      triggerAt: newTriggerAt ?? target.nextTriggerAt,
+      countdownOffset: newCountdownOffset,
+      scheduleRule: target.scheduleRule,
+      followUpNag: target.followUpNag,
+      timezoneAnchor: target.timezoneAnchor,
+      sourceTranscript: sourcePrompt,
+      source: AssistantDraftSource.aiAssistant,
+    );
   }
 
   String describeHeadline() {
@@ -279,6 +322,30 @@ class AssistantPendingAction {
       case AssistantIntentType.askClarification:
         return '';
     }
+  }
+
+  /// Human-readable change summary shown inside the Confirmation Card for edits.
+  List<String> describeProposedChanges() {
+    if (type != AssistantIntentType.updateReminder) {
+      return const [];
+    }
+    final lines = <String>[];
+    if (newTitle != null) lines.add('Title -> "$newTitle"');
+    if (newTriggerAt != null) {
+      lines.add('Time -> ${newTriggerAt!.toLocal()}');
+    }
+    if (newCountdownOffset != null) {
+      lines.add('Countdown -> ${newCountdownOffset!.inMinutes}m');
+    }
+    if (newAlertMode != null) {
+      lines.add(
+        'Alert Mode -> ${newAlertMode == AlertMode.alarm ? 'Alarm' : 'Normal'}',
+      );
+    }
+    if (newSticky != null) {
+      lines.add('Sticky -> ${newSticky! ? 'On' : 'Dismissible'}');
+    }
+    return lines;
   }
 }
 
@@ -377,7 +444,7 @@ abstract final class ScopedLlmResponseParser {
       case AssistantIntentType.queryReminders:
         return ParsedLlmIntent(
           type: action,
-          filter: _parseFilter(decoded, now),
+          filter: _parseFilter(decoded, allowHistoryStates: true),
         );
       case AssistantIntentType.snoozeReminder:
         final snoozeMinutes = _parsePositiveInt(decoded['snooze_minutes']);
@@ -388,12 +455,12 @@ abstract final class ScopedLlmResponseParser {
         }
         return ParsedLlmIntent(
           type: action,
-          filter: _parseFilter(decoded, now),
+          filter: _parseFilter(decoded, allowHistoryStates: false),
           snoozeMinutes: snoozeMinutes,
         );
       case AssistantIntentType.updateReminder:
         final newTitle = (decoded['new_title'] as String?)?.trim();
-        final newTriggerIso = decoded['new_trigger_iso'] as String?;
+        final newTriggerIso = (decoded['new_trigger_iso'] as String?)?.trim();
         final newTriggerAt = newTriggerIso != null && newTriggerIso.isNotEmpty
             ? DateTime.tryParse(newTriggerIso)?.toLocal()
             : null;
@@ -417,7 +484,7 @@ abstract final class ScopedLlmResponseParser {
         }
         return ParsedLlmIntent(
           type: action,
-          filter: _parseFilter(decoded, now),
+          filter: _parseFilter(decoded, allowHistoryStates: false),
           newTitle: (newTitle == null || newTitle.isEmpty) ? null : newTitle,
           newTriggerAt: newTriggerAt,
           newCountdownOffset: newDelayMins != null
@@ -431,7 +498,7 @@ abstract final class ScopedLlmResponseParser {
       case AssistantIntentType.deleteReminder:
         return ParsedLlmIntent(
           type: action,
-          filter: _parseFilter(decoded, now),
+          filter: _parseFilter(decoded, allowHistoryStates: false),
         );
     }
   }
@@ -464,16 +531,27 @@ abstract final class ScopedLlmResponseParser {
     final parsedTrigger = triggerIso != null && triggerIso.isNotEmpty
         ? DateTime.tryParse(triggerIso)?.toLocal()
         : null;
+    if (triggerIso != null && triggerIso.isNotEmpty && parsedTrigger == null) {
+      throw const FormatException('Invalid trigger_iso');
+    }
 
     if (kindRaw == 'recurring' ||
         (intervalValue != null && intervalUnitRaw != null)) {
-      final value = intervalValue ?? 1;
+      if (intervalValue == null || intervalUnitRaw == null) {
+        throw const FormatException(
+          'Recurring reminder requires interval_value and interval_unit',
+        );
+      }
       final unit = switch (intervalUnitRaw) {
+        'minutes' || 'minute' || 'm' => IntervalUnit.minutes,
         'hours' || 'hour' || 'h' => IntervalUnit.hours,
         'days' || 'day' || 'd' => IntervalUnit.days,
-        _ => IntervalUnit.minutes,
+        _ => throw const FormatException('Unsupported interval_unit'),
       };
-      final rule = ScheduleRule(intervalValue: value, intervalUnit: unit);
+      final rule = ScheduleRule(
+        intervalValue: intervalValue,
+        intervalUnit: unit,
+      );
       final firstTrigger =
           parsedTrigger ??
           ScheduleCalculator.computeNextTrigger(
@@ -496,7 +574,12 @@ abstract final class ScopedLlmResponseParser {
 
     if (kindRaw == 'countdown' ||
         (delayMinutes != null && parsedTrigger == null)) {
-      final mins = (delayMinutes ?? 15).clamp(1, 10080);
+      if (delayMinutes == null) {
+        throw const FormatException(
+          'Countdown requires positive delay_minutes',
+        );
+      }
+      final mins = delayMinutes.clamp(1, 10080);
       final offset = Duration(minutes: mins);
       return AssistantReminderDraft(
         title: title,
@@ -534,9 +617,9 @@ abstract final class ScopedLlmResponseParser {
   }
 
   static LocalReminderFilter _parseFilter(
-    Map<String, dynamic> decoded,
-    DateTime now,
-  ) {
+    Map<String, dynamic> decoded, {
+    required bool allowHistoryStates,
+  }) {
     final kwRaw = decoded['title_keywords'];
     final keywords = <String>[
       if (kwRaw is List)
@@ -550,7 +633,10 @@ abstract final class ScopedLlmResponseParser {
       for (final raw in statesRaw) {
         if (raw is String) {
           final parsed = _tryParseState(raw);
-          if (parsed != null) {
+          if (parsed != null &&
+              parsed != ReminderState.deleted &&
+              (allowHistoryStates ||
+                  LocalReminderFilter.defaultActiveStates.contains(parsed))) {
             states.add(parsed);
           }
         }

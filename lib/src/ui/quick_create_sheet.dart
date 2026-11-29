@@ -54,7 +54,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
   void initState() {
     super.initState();
     final existing = widget.existing;
-    final draft = existing == null ? widget.initialDraft : null;
+    final draft = widget.initialDraft;
     final now = widget.coordinator.currentTime;
     final draftRule = draft?.scheduleRule;
     _recurringDraft = draft != null && draftRule != null
@@ -73,7 +73,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
         : RecurringFormDraft.fromExisting(existing);
 
     _titleController = TextEditingController(
-      text: existing?.title ?? draft?.title ?? '',
+      text: draft?.title ?? existing?.title ?? '',
     );
     _notesController = TextEditingController(text: existing?.notes ?? '');
     _intervalValueController = TextEditingController(
@@ -82,7 +82,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     _maxOccurrencesController = TextEditingController(
       text: _recurringDraft.maxOccurrencesText,
     );
-    final nag = existing?.followUpNag ?? draft?.followUpNag;
+    final nag = draft?.followUpNag ?? existing?.followUpNag;
     _nagEnabled = nag != null;
     _nagMinutesController = TextEditingController(
       text: (nag?.intervalMinutes ?? 15).toString(),
@@ -92,11 +92,11 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
       text: (nag?.maxCount ?? prefs.defaultFollowUpNagMaxCount).toString(),
     );
 
-    _kind = existing?.kind ?? draft?.kind ?? ReminderKind.oneShotDatetime;
+    _kind = draft?.kind ?? existing?.kind ?? ReminderKind.oneShotDatetime;
     final defaultTime = now.add(const Duration(hours: 1));
     _selectedDateTime =
-        existing?.nextTriggerAt ??
         draft?.triggerAt ??
+        existing?.nextTriggerAt ??
         DateTime(
           defaultTime.year,
           defaultTime.month,
@@ -105,7 +105,7 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
           defaultTime.minute,
         );
 
-    final parts = draft != null
+    final parts = (draft != null && draft.countdownOffset != null)
         ? draft.countdownDisplayParts()
         : (() {
             final remainingMinutes = existing?.kind == ReminderKind.countdown
@@ -129,9 +129,9 @@ class _QuickCreateSheetState extends State<QuickCreateSheet> {
     );
 
     _alertMode =
-        existing?.alertMode ?? draft?.alertMode ?? prefs.defaultAlertMode;
+        draft?.alertMode ?? existing?.alertMode ?? prefs.defaultAlertMode;
     _sticky =
-        existing?.sticky ?? draft?.sticky ?? prefs.defaultStickyFor(_alertMode);
+        draft?.sticky ?? existing?.sticky ?? prefs.defaultStickyFor(_alertMode);
     _stickyEditedManually = draft?.hasExplicitSticky ?? false;
   }
 
