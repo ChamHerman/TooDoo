@@ -14,6 +14,8 @@ import '../domain/scoped_assistant.dart';
 /// `/chat/completions`, runtime-flagged Hosted Default Proxy with Play Integrity
 /// and quota parsing, bounded schema retry, and 2-turn clarification capping.
 abstract final class ScopedAssistantService {
+  static const Duration _attestationTimeout = Duration(seconds: 10);
+
   static Future<AssistantTurnOutcome> runTurn({
     required String prompt,
     required List<AssistantHistoryMessage> history,
@@ -21,6 +23,7 @@ abstract final class ScopedAssistantService {
     required ByokConfig byokConfig,
     required ByokCredentials byokCredentials,
     HostedProxyConfig hostedProxyConfig = const HostedProxyConfig(),
+    ProxyQuotaStatus? currentHostedQuota,
     PlayIntegrityAttestationProvider playIntegrityProvider =
         const NoopPlayIntegrityAttestationProvider(),
     required List<Reminder> allReminders,
@@ -57,6 +60,7 @@ abstract final class ScopedAssistantService {
         history: history,
         clarificationTurnsUsed: clarificationTurnsUsed,
         hostedProxyConfig: hostedProxyConfig,
+        currentHostedQuota: currentHostedQuota,
         playIntegrityProvider: playIntegrityProvider,
         allReminders: allReminders,
         preferences: preferences,
@@ -210,6 +214,7 @@ abstract final class ScopedAssistantService {
     required List<AssistantHistoryMessage> history,
     required int clarificationTurnsUsed,
     required HostedProxyConfig hostedProxyConfig,
+    required ProxyQuotaStatus? currentHostedQuota,
     required PlayIntegrityAttestationProvider playIntegrityProvider,
     required List<Reminder> allReminders,
     required AppPreferences preferences,
@@ -217,6 +222,15 @@ abstract final class ScopedAssistantService {
     required PlatformBridge platformBridge,
     required AssistantHttpClient httpClient,
   }) async {
+    final now = clock.now();
+    if (currentHostedQuota != null &&
+        currentHostedQuota.isCurrentlyExhausted(now)) {
+      return AssistantTurnOutcome(
+        quotaStatus: currentHostedQuota,
+        errorMessage: _formatExhaustedFallbackMessage(currentHostedQuota),
+      );
+    }
+
     final endpoint = hostedProxyConfig.endpointUrl.trim();
     final installToken = hostedProxyConfig.installToken.trim();
     final urlAssessment = EndpointUrlPolicy.evaluate(endpoint);
@@ -228,7 +242,7 @@ abstract final class ScopedAssistantService {
     if (installToken.isEmpty ||
         ByokCredentials.containsControlChars(installToken)) {
       return const AssistantTurnOutcome(
-        errorMessage: 'Hosted AI unavailable cleanly; use offline shortcuts ("in 20m"), + manual entry, or BYOK in Settings.',
+        errorMessage: 'Hosted AI unavailable cleanly; use offline shortcuts ("in 20m", "every 2h"), + manual entry, or BYOK in Settings.',
       );
     }
     try {
@@ -243,7 +257,6 @@ abstract final class ScopedAssistantService {
       );
     }
 
-    final now = clock.now();
     final counts = _computeAggregateCounts(allReminders);
     final payloadBody = ScopedAssistantPrompt.buildScopedPayloadMap(
       prompt: prompt,
@@ -255,40 +268,49 @@ abstract final class ScopedAssistantService {
       recurringCount: counts.recurring,
       installToken: installToken,
     );
-    final payloadHash = computeProxyRequestDigest(jsonEncode(payloadBody));
-    final attestationToken = await playIntegrityProvider.fetchAttestationToken(
-      requestHash: payloadHash,
-    );
-    final headers = <String, String>{
-      'Accept': 'application/json',
-      if (attestationToken != null &&
-          attestationToken.trim().isNotEmpty &&
-          !ByokCredentials.containsControlChars(attestationToken))
-        'X-Play-Integrity-Token': attestationToken.trim(),
-    };
 
     ProxyQuotaStatus? latestQuota;
-    final tokenCredentialsForSanitization = ByokCredentials(
+    final observedAttestationTokens = <String, String>{};
+    ByokCredentials currentRedactionCredentials() => ByokCredentials(
       apiKey: installToken,
-      customHeaders: attestationToken == null
-          ? const {}
-          : {'x-play-integrity-token': attestationToken},
+      customHeaders: observedAttestationTokens,
     );
+
+    Future<_HostedProxyAttemptResult> executeAttempt(
+      Map<String, Object?> attemptBody,
+    ) async {
+      final digest = computeProxyRequestDigest(jsonEncode(attemptBody));
+      final attestation = await playIntegrityProvider
+          .fetchAttestationToken(requestHash: digest)
+          .timeout(_attestationTimeout);
+      if (attestation != null && attestation.trim().isNotEmpty) {
+        observedAttestationTokens['attestation_${observedAttestationTokens.length}'] =
+            attestation.trim();
+      }
+      final headers = <String, String>{
+        'Accept': 'application/json',
+        if (attestation != null &&
+            attestation.trim().isNotEmpty &&
+            !ByokCredentials.containsControlChars(attestation))
+          'X-Play-Integrity-Token': attestation.trim(),
+      };
+      return _dispatchHostedProxyCall(
+        httpClient: httpClient,
+        uri: Uri.parse(endpoint),
+        headers: headers,
+        body: attemptBody,
+        prompt: prompt,
+        now: now,
+        preferences: preferences,
+        onQuotaParsed: (quota) => latestQuota = quota,
+      );
+    }
 
     try {
       var usedRetry = false;
       ParsedLlmIntent parsed;
       try {
-        final first = await _dispatchHostedProxyCall(
-          httpClient: httpClient,
-          uri: Uri.parse(endpoint),
-          headers: headers,
-          body: payloadBody,
-          prompt: prompt,
-          now: now,
-          preferences: preferences,
-        );
-        latestQuota = first.quota;
+        final first = await executeAttempt(payloadBody);
         if (first.quotaExhaustedMessage != null) {
           return AssistantTurnOutcome(
             quotaStatus: first.quota,
@@ -297,6 +319,12 @@ abstract final class ScopedAssistantService {
         }
         parsed = first.parsed!;
       } on FormatException {
+        if (latestQuota != null && latestQuota!.isExhausted) {
+          return AssistantTurnOutcome(
+            quotaStatus: latestQuota,
+            errorMessage: _formatExhaustedFallbackMessage(latestQuota!),
+          );
+        }
         usedRetry = true;
         final retryPayload = <String, Object?>{
           ...payloadBody,
@@ -305,16 +333,7 @@ abstract final class ScopedAssistantService {
             {'role': 'user', 'content': ScopedAssistantPrompt.schemaRetryHint},
           ],
         };
-        final second = await _dispatchHostedProxyCall(
-          httpClient: httpClient,
-          uri: Uri.parse(endpoint),
-          headers: headers,
-          body: retryPayload,
-          prompt: prompt,
-          now: now,
-          preferences: preferences,
-        );
-        latestQuota = second.quota;
+        final second = await executeAttempt(retryPayload);
         if (second.quotaExhaustedMessage != null) {
           return AssistantTurnOutcome(
             quotaStatus: second.quota,
@@ -346,27 +365,20 @@ abstract final class ScopedAssistantService {
     } on TimeoutException {
       return AssistantTurnOutcome(
         quotaStatus: latestQuota,
-        errorMessage: 'Hosted Assistant timed out. Use offline shortcuts ("in 20m"), manual + entry, or BYOK in Settings.',
+        errorMessage: 'Hosted Assistant timed out. Use offline shortcuts ("in 20m", "every 2h"), manual + entry, or BYOK in Settings.',
       );
     } on Object catch (err) {
       return AssistantTurnOutcome(
         quotaStatus: latestQuota,
         errorMessage: sanitizeSecretText(
           'Hosted Assistant failed ($err). Use offline shortcuts or configure BYOK in Settings.',
-          credentials: tokenCredentialsForSanitization,
+          credentials: currentRedactionCredentials(),
         ),
       );
     }
   }
 
-  static Future<
-    ({
-      ParsedLlmIntent? parsed,
-      ProxyQuotaStatus quota,
-      String? quotaExhaustedMessage,
-    })
-  >
-  _dispatchHostedProxyCall({
+  static Future<_HostedProxyAttemptResult> _dispatchHostedProxyCall({
     required AssistantHttpClient httpClient,
     required Uri uri,
     required Map<String, String> headers,
@@ -374,6 +386,7 @@ abstract final class ScopedAssistantService {
     required String prompt,
     required DateTime now,
     required AppPreferences preferences,
+    required void Function(ProxyQuotaStatus) onQuotaParsed,
   }) async {
     final response = await httpClient.postJson(
       uri: uri,
@@ -395,17 +408,12 @@ abstract final class ScopedAssistantService {
       headers: response.headers,
       decodedBody: decodedMap,
     );
+    onQuotaParsed(quota);
 
-    if (response.statusCode == 429 ||
-        (response.statusCode >= 200 &&
-            response.statusCode < 300 &&
-            quota.isExhausted &&
-            decodedMap?['intent'] == null &&
-            decodedMap?['choices'] == null)) {
-      return (
-        parsed: null,
+    if (response.statusCode == 429) {
+      return _HostedProxyAttemptResult(
         quota: quota,
-        quotaExhaustedMessage: 'Hosted free quota exhausted. Use offline Quick-Parser shortcuts ("in 20m", "every 2h"), manual + entry, or configure BYOK in Settings.',
+        quotaExhaustedMessage: _formatExhaustedFallbackMessage(quota),
       );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -415,17 +423,29 @@ abstract final class ScopedAssistantService {
       throw const FormatException('Invalid proxy JSON body');
     }
 
-    final rawContent = _extractProxyIntentJson(decodedMap);
+    final rawContent = _tryExtractProxyIntentJson(decodedMap);
+    if (rawContent == null) {
+      if (quota.isExhausted) {
+        return _HostedProxyAttemptResult(
+          quota: quota,
+          quotaExhaustedMessage: _formatExhaustedFallbackMessage(quota),
+        );
+      }
+      throw const FormatException(
+        'Missing intent or choices in proxy response',
+      );
+    }
+
     final parsed = ScopedLlmResponseParser.parse(
       rawContent: rawContent,
       sourcePrompt: prompt,
       now: now,
       defaults: preferences,
     );
-    return (parsed: parsed, quota: quota, quotaExhaustedMessage: null);
+    return _HostedProxyAttemptResult(parsed: parsed, quota: quota);
   }
 
-  static String _extractProxyIntentJson(Map<String, dynamic> decodedMap) {
+  static String? _tryExtractProxyIntentJson(Map<String, dynamic> decodedMap) {
     final intent = decodedMap['intent'];
     if (intent is Map<String, dynamic>) {
       return jsonEncode(intent);
@@ -449,7 +469,11 @@ abstract final class ScopedAssistantService {
         }
       }
     }
-    throw const FormatException('Missing intent or choices in proxy response');
+    return null;
+  }
+
+  static String _formatExhaustedFallbackMessage(ProxyQuotaStatus quota) {
+    return '${quota.describeLabel()}. Use offline Quick-Parser shortcuts ("in 20m", "every 2h"), manual + entry, or configure BYOK in Settings.';
   }
 
   static AssistantTurnOutcome _resolveLocally({
@@ -627,4 +651,16 @@ abstract final class ScopedAssistantService {
       source: AssistantDraftSource.aiAssistant,
     );
   }
+}
+
+class _HostedProxyAttemptResult {
+  const _HostedProxyAttemptResult({
+    this.parsed,
+    required this.quota,
+    this.quotaExhaustedMessage,
+  });
+
+  final ParsedLlmIntent? parsed;
+  final ProxyQuotaStatus quota;
+  final String? quotaExhaustedMessage;
 }

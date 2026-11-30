@@ -60,6 +60,10 @@ abstract final class ScopedAssistantPrompt {
     String? installToken,
   }) {
     final timestampIso = now.toIso8601String();
+    final rawToken = installToken?.trim();
+    final cleanToken = (rawToken != null && rawToken.isNotEmpty)
+        ? rawToken
+        : null;
     return <String, Object?>{
       'prompt': prompt.trim(),
       'conversation_history': [
@@ -74,7 +78,7 @@ abstract final class ScopedAssistantPrompt {
         'recurring_count': recurringCount,
       },
       'client_timestamp': timestampIso,
-      'install_token': ?installToken,
+      'install_token': ?cleanToken,
     };
   }
 

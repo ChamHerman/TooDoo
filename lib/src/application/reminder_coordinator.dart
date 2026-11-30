@@ -127,8 +127,14 @@ class ReminderCoordinator extends ChangeNotifier {
   /// Latest quota status observed from Hosted Proxy responses.
   ProxyQuotaStatus? get hostedQuotaStatus => _hostedQuotaStatus;
 
-  /// Updates the runtime [HostedProxyConfig] flag cleanly.
+  /// Updates the runtime [HostedProxyConfig] flag cleanly, clearing stale quota
+  /// telemetry when the proxy is disabled or switched to another endpoint/token.
   void updateHostedProxyConfig(HostedProxyConfig config) {
+    if (!config.enabled ||
+        config.endpointUrl != _hostedProxyConfig.endpointUrl ||
+        config.installToken != _hostedProxyConfig.installToken) {
+      _hostedQuotaStatus = null;
+    }
     _hostedProxyConfig = config;
     notifyListeners();
   }
@@ -657,6 +663,7 @@ class ReminderCoordinator extends ChangeNotifier {
         byokConfig: _byokConfig,
         byokCredentials: _byokCredentials,
         hostedProxyConfig: _hostedProxyConfig,
+        hostedQuotaStatus: _hostedQuotaStatus,
         preferences: _preferences,
       );
     });
@@ -667,6 +674,7 @@ class ReminderCoordinator extends ChangeNotifier {
       byokConfig: snapshot.byokConfig,
       byokCredentials: snapshot.byokCredentials,
       hostedProxyConfig: snapshot.hostedProxyConfig,
+      currentHostedQuota: snapshot.hostedQuotaStatus,
       playIntegrityProvider: _playIntegrityProvider,
       allReminders: snapshot.allReminders,
       preferences: snapshot.preferences,
@@ -674,7 +682,12 @@ class ReminderCoordinator extends ChangeNotifier {
       platformBridge: _platformBridge,
       httpClient: _assistantHttpClient,
     );
-    if (outcome.quotaStatus != null) {
+    if (outcome.quotaStatus != null &&
+        _hostedProxyConfig.enabled &&
+        _hostedProxyConfig.endpointUrl ==
+            snapshot.hostedProxyConfig.endpointUrl &&
+        _hostedProxyConfig.installToken ==
+            snapshot.hostedProxyConfig.installToken) {
       _hostedQuotaStatus = outcome.quotaStatus;
       notifyListeners();
     }

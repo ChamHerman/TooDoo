@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 
 import '../application/reminder_coordinator.dart';
 import '../domain/assistant_models.dart';
-import '../domain/hosted_proxy_config.dart';
 import '../domain/offline_quick_parser.dart';
 import '../domain/reminder.dart';
 import '../domain/schedule_rule.dart';
@@ -91,7 +90,6 @@ class _AssistantSheetState extends State<AssistantSheet> {
   AssistantQuerySummary? _querySummary;
   AssistantClarificationPrompt? _clarification;
   AssistantReminderDraft? _manualHandoffDraft;
-  ProxyQuotaStatus? _quotaStatus;
   int _clarificationTurnsUsed = 0;
   bool _stickyManuallyToggled = false;
   String? _statusNote;
@@ -245,6 +243,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
     }
   }
 
+  bool get _hasUsableAiBackend =>
+      widget.coordinator.byokConfig.isConfigured ||
+      widget.coordinator.hostedProxyConfig.isUsable;
+
   Future<void> _parseCurrentInput() async {
     if (_saving || _thinking) {
       return;
@@ -267,9 +269,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       return;
     }
 
-    if ((widget.coordinator.byokConfig.isConfigured ||
-            widget.coordinator.hostedProxyConfig.enabled) &&
-        _promptController.text.trim().isNotEmpty) {
+    if (_hasUsableAiBackend && _promptController.text.trim().isNotEmpty) {
       await _runAiTurn(_promptController.text);
       return;
     }
@@ -280,7 +280,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       _clarification = null;
       _manualHandoffDraft = null;
       _stickyManuallyToggled = false;
-      _statusNote = result.hint;
+      _statusNote = 'No AI backend enabled. Use offline shortcuts ("in 20m", "every 2h", "at 8pm", "tomorrow"), tap + to add manually, or set up BYOK in Settings.';
     });
   }
 
@@ -289,8 +289,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       return;
     }
     _stopListeningIfActive();
-    if (widget.coordinator.byokConfig.isConfigured ||
-        widget.coordinator.hostedProxyConfig.enabled) {
+    if (_hasUsableAiBackend) {
       await _runAiTurn(_promptController.text);
       return;
     }
@@ -312,7 +311,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       return;
     }
     setState(() {
-      _statusNote = 'No AI backend configured. Use offline shortcuts ("in 20m", "every 2h", "at 8pm", "tomorrow"), tap + manually, or set up BYOK in Settings.';
+      _statusNote = 'No AI backend enabled. Use offline shortcuts ("in 20m", "every 2h", "at 8pm", "tomorrow"), tap + to add manually, or set up BYOK in Settings.';
     });
   }
 
@@ -380,62 +379,65 @@ class _AssistantSheetState extends State<AssistantSheet> {
       _manualHandoffDraft = null;
     });
 
-    final outcome = await widget.coordinator.submitAiAssistantPrompt(
-      prompt: wirePrompt,
-      history: requestHistory,
-      clarificationTurnsUsed: requestTurns,
-    );
-    if (!mounted || _aiRequestSeq != requestSeq) {
-      return;
-    }
+    try {
+      final outcome = await widget.coordinator.submitAiAssistantPrompt(
+        prompt: wirePrompt,
+        history: requestHistory,
+        clarificationTurnsUsed: requestTurns,
+      );
+      if (!mounted || _aiRequestSeq != requestSeq) {
+        return;
+      }
 
-    // Commit clarification turn + history only if the network turn succeeded cleanly.
-    if (fromClarificationChip && outcome.errorMessage == null) {
-      _conversationHistory
-        ..clear()
-        ..addAll(requestHistory);
-      _clarificationTurnsUsed = requestTurns;
-    } else if (outcome.manualHandoffRequired) {
-      _conversationHistory
-        ..clear()
-        ..addAll(requestHistory);
-      _clarificationTurnsUsed = requestTurns;
-    }
+      // Commit clarification turn + history only if the network turn succeeded cleanly.
+      if (fromClarificationChip && outcome.errorMessage == null) {
+        _conversationHistory
+          ..clear()
+          ..addAll(requestHistory);
+        _clarificationTurnsUsed = requestTurns;
+      } else if (outcome.manualHandoffRequired) {
+        _conversationHistory
+          ..clear()
+          ..addAll(requestHistory);
+        _clarificationTurnsUsed = requestTurns;
+      }
 
-    setState(() {
-      _thinking = false;
-      if (outcome.pendingAction != null) {
-        final action = outcome.pendingAction!;
-        _pendingAction = action.isCreate && action.createDraft != null
-            ? action.withCreateDraft(
-                action.createDraft!.copyWith(
-                  sourceTranscript: _promptController.text.trim().replaceAll(
-                    RegExp(r'\s+'),
-                    ' ',
+      setState(() {
+        _thinking = false;
+        if (outcome.pendingAction != null) {
+          final action = outcome.pendingAction!;
+          _pendingAction = action.isCreate && action.createDraft != null
+              ? action.withCreateDraft(
+                  action.createDraft!.copyWith(
+                    sourceTranscript: _promptController.text.trim().replaceAll(
+                      RegExp(r'\s+'),
+                      ' ',
+                    ),
                   ),
-                ),
+                )
+              : action;
+          _stickyManuallyToggled =
+              _pendingAction?.createDraft?.hasExplicitSticky ?? false;
+        } else {
+          _pendingAction = null;
+          _stickyManuallyToggled = false;
+        }
+        _querySummary = outcome.querySummary;
+        _clarification = outcome.clarification;
+        _manualHandoffDraft = outcome.manualHandoffRequired
+            ? outcome.manualHandoffDraft?.copyWith(
+                title: _baseAiPrompt.isNotEmpty
+                    ? _baseAiPrompt
+                    : outcome.manualHandoffDraft?.title,
               )
-            : action;
-        _stickyManuallyToggled =
-            _pendingAction?.createDraft?.hasExplicitSticky ?? false;
-      } else {
-        _pendingAction = null;
-        _stickyManuallyToggled = false;
+            : null;
+        _statusNote = outcome.errorMessage;
+      });
+    } finally {
+      if (mounted && _aiRequestSeq == requestSeq && _thinking) {
+        setState(() => _thinking = false);
       }
-      _querySummary = outcome.querySummary;
-      _clarification = outcome.clarification;
-      _manualHandoffDraft = outcome.manualHandoffRequired
-          ? outcome.manualHandoffDraft?.copyWith(
-              title: _baseAiPrompt.isNotEmpty
-                  ? _baseAiPrompt
-                  : outcome.manualHandoffDraft?.title,
-            )
-          : null;
-      _statusNote = outcome.errorMessage;
-      if (outcome.quotaStatus != null) {
-        _quotaStatus = outcome.quotaStatus;
-      }
-    });
+    }
   }
 
   Future<void> _confirmPendingAction() async {
@@ -502,382 +504,396 @@ class _AssistantSheetState extends State<AssistantSheet> {
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
-    final byokConfigured = widget.coordinator.byokConfig.isConfigured;
-    final proxyEnabled = widget.coordinator.hostedProxyConfig.enabled;
-    final quotaStatus = _quotaStatus ?? widget.coordinator.hostedQuotaStatus;
 
-    return Container(
-      key: const Key('assistant_sheet'),
-      decoration: const BoxDecoration(
-        color: TooDooColors.surface,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-        border: Border(top: BorderSide(color: TooDooColors.border)),
-      ),
-      padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottomInset),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+    return ListenableBuilder(
+      listenable: widget.coordinator,
+      builder: (context, _) {
+        final byokConfigured = widget.coordinator.byokConfig.isConfigured;
+        final proxyUsable = widget.coordinator.hostedProxyConfig.isUsable;
+        final quotaStatus = widget.coordinator.hostedQuotaStatus;
+
+        return Container(
+          key: const Key('assistant_sheet'),
+          decoration: const BoxDecoration(
+            color: TooDooColors.surface,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+            border: Border(top: BorderSide(color: TooDooColors.border)),
+          ),
+          padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottomInset),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  'ASSISTANT',
-                  style: TooDooTheme.monoNumeric.copyWith(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.5,
-                    color: accent,
-                  ),
-                ),
-                const Spacer(),
-                Text(
-                  _speechStatus == SpeechStatus.listening
-                      ? 'On-Device STT · Listening'
-                      : byokConfigured
-                      ? 'On-Device STT · Scoped BYOK'
-                      : proxyEnabled
-                      ? 'On-Device STT · Hosted Proxy'
-                      : 'On-Device STT & Quick-Parser',
-                  style: TooDooTheme.monoNumeric.copyWith(
-                    fontSize: 11,
-                    color: _speechStatus == SpeechStatus.listening
-                        ? TooDooColors.urgencyCoral
-                        : TooDooColors.textMuted,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: TextField(
-                    key: const Key('assistant_prompt_field'),
-                    controller: _promptController,
-                    maxLines: 3,
-                    minLines: 1,
-                    textInputAction: TextInputAction.done,
-                    onChanged: _onPromptChanged,
-                    onSubmitted: (_) => _parseCurrentInput(),
-                    decoration: const InputDecoration(
-                      labelText: 'Describe a Reminder or shortcut',
-                      hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "what is due?"',
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                IconButton.filledTonal(
-                  key: const Key('assistant_mic_button'),
-                  tooltip: _speechStatus == SpeechStatus.listening
-                      ? 'Stop dictation'
-                      : 'Dictate on-device',
-                  onPressed: (_saving || _thinking) ? null : _toggleMicrophone,
-                  style: IconButton.styleFrom(
-                    backgroundColor: _speechStatus == SpeechStatus.listening
-                        ? TooDooColors.urgencyCoral.withValues(alpha: 0.22)
-                        : TooDooColors.surfaceElevated,
-                    foregroundColor: _speechStatus == SpeechStatus.listening
-                        ? TooDooColors.urgencyCoral
-                        : accent,
-                    minimumSize: const Size(48, 48),
-                  ),
-                  icon: Icon(
-                    _speechStatus == SpeechStatus.listening
-                        ? Icons.stop_rounded
-                        : Icons.mic_none_rounded,
-                  ),
-                ),
-              ],
-            ),
-            if (_speechStatus == SpeechStatus.offlinePackMissing) ...[
-              const SizedBox(height: 10),
-              RetroSurfaceCard(
-                key: const Key('assistant_offline_pack_notice'),
-                borderColor: TooDooColors.amberAccent.withValues(alpha: 0.7),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                Row(
                   children: [
                     Text(
-                      _speechMessage ?? 'On-device speech pack not installed. TooDoo refuses cloud STT to keep audio private — download an offline voice pack or type manually.',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: TooDooColors.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: OutlinedButton(
-                        key: const Key('assistant_install_speech_pack_button'),
-                        onPressed: () => widget.coordinator.speechBridge
-                            .openOfflineSpeechPackSettings(),
-                        child: const Text('Install Offline Speech Pack'),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ] else if (_speechStatus == SpeechStatus.permissionDenied ||
-                _speechStatus == SpeechStatus.error) ...[
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _speechMessage ??
-                          (_speechStatus == SpeechStatus.permissionDenied
-                              ? 'Microphone access denied. Enable it in App Settings or type manually.'
-                              : 'On-device dictation unavailable. Type manually or try again.'),
-                      key: const Key('assistant_speech_status_note'),
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: TooDooColors.amberAccent,
-                      ),
-                    ),
-                  ),
-                  if (_speechStatus == SpeechStatus.permissionDenied) ...[
-                    const SizedBox(width: 8),
-                    OutlinedButton(
-                      key: const Key('assistant_open_app_settings_button'),
-                      onPressed: () =>
-                          widget.coordinator.speechBridge.openAppSettings(),
-                      child: const Text('App Settings'),
-                    ),
-                  ],
-                ],
-              ),
-            ],
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton(
-                    key: const Key('assistant_parse_button'),
-                    onPressed: (_saving || _thinking)
-                        ? null
-                        : _parseCurrentInput,
-                    child: const Text('Preview'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                OutlinedButton(
-                  key: const Key('assistant_refine_ai_button'),
-                  onPressed: (_saving || _thinking)
-                      ? null
-                      : _handleRefineWithAi,
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: TooDooColors.textPrimary,
-                    side: const BorderSide(color: TooDooColors.border),
-                  ),
-                  child: Text(_thinking ? 'Thinking...' : 'Refine with AI'),
-                ),
-              ],
-            ),
-            if (quotaStatus != null && !byokConfigured) ...[
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Container(
-                  key: const Key('assistant_proxy_quota_badge'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color:
-                        (quotaStatus.isExhausted
-                                ? TooDooColors.urgencyCoral
-                                : accent)
-                            .withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color:
-                          (quotaStatus.isExhausted
-                                  ? TooDooColors.urgencyCoral
-                                  : accent)
-                              .withValues(alpha: 0.6),
-                    ),
-                  ),
-                  child: Text(
-                    quotaStatus.describeLabel(),
-                    style: TooDooTheme.monoNumeric.copyWith(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: quotaStatus.isExhausted
-                          ? TooDooColors.urgencyCoral
-                          : accent,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-            if (_statusNote != null) ...[
-              const SizedBox(height: 10),
-              Text(
-                _statusNote!,
-                key: const Key('assistant_status_note'),
-                style: const TextStyle(
-                  fontSize: 12,
-                  color: TooDooColors.textMuted,
-                ),
-              ),
-            ],
-            if (_manualHandoffDraft != null) ...[
-              const SizedBox(height: 10),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton(
-                  key: const Key('assistant_manual_handoff_button'),
-                  onPressed: () => Navigator.of(
-                    context,
-                  ).pop(AssistantSheetResult.editInSheet(_manualHandoffDraft!)),
-                  child: const Text('Edit in Sheet'),
-                ),
-              ),
-            ],
-            if (_clarification != null) ...[
-              const SizedBox(height: 12),
-              RetroSurfaceCard(
-                key: const Key('assistant_clarification_card'),
-                borderColor: accent.withValues(alpha: 0.6),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      _clarification!.question,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: TooDooColors.textPrimary,
-                      ),
-                    ),
-                    if (_clarification!.quickReplyChips.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          for (
-                            var i = 0;
-                            i < _clarification!.quickReplyChips.length;
-                            i++
-                          )
-                            ActionChip(
-                              key: Key('assistant_clarification_chip_$i'),
-                              label: Text(_clarification!.quickReplyChips[i]),
-                              backgroundColor: TooDooColors.surfaceElevated,
-                              side: const BorderSide(
-                                color: TooDooColors.border,
-                              ),
-                              labelStyle: const TextStyle(
-                                fontSize: 12,
-                                color: TooDooColors.textPrimary,
-                              ),
-                              onPressed: _thinking
-                                  ? null
-                                  : () => _selectClarificationChip(
-                                      _clarification!.quickReplyChips[i],
-                                    ),
-                            ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-            if (_querySummary != null) ...[
-              const SizedBox(height: 12),
-              RetroSurfaceCard(
-                key: const Key('assistant_query_results_card'),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      _querySummary!.summaryLabel,
+                      'ASSISTANT',
                       style: TooDooTheme.monoNumeric.copyWith(
-                        fontSize: 11,
+                        fontSize: 12,
                         fontWeight: FontWeight.w700,
+                        letterSpacing: 1.5,
                         color: accent,
                       ),
                     ),
-                    for (final item in _querySummary!.matches.take(8)) ...[
-                      const SizedBox(height: 6),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              item.title,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: TooDooColors.textPrimary,
-                              ),
-                            ),
-                          ),
-                          Text(
-                            '${_formatStateLabel(item.state)} · ${formatDateTimeStamp(item.nextTriggerAt)}',
-                            style: TooDooTheme.monoNumeric.copyWith(
-                              fontSize: 10,
-                              color: TooDooColors.textMuted,
-                            ),
-                          ),
-                        ],
+                    const Spacer(),
+                    Text(
+                      _speechStatus == SpeechStatus.listening
+                          ? 'On-Device STT · Listening'
+                          : byokConfigured
+                          ? 'On-Device STT · Scoped BYOK'
+                          : proxyUsable
+                          ? 'On-Device STT · Hosted Proxy'
+                          : 'On-Device STT & Quick-Parser',
+                      style: TooDooTheme.monoNumeric.copyWith(
+                        fontSize: 11,
+                        color: _speechStatus == SpeechStatus.listening
+                            ? TooDooColors.urgencyCoral
+                            : TooDooColors.textMuted,
                       ),
-                    ],
+                    ),
                   ],
                 ),
-              ),
-            ],
-            if (_pendingAction != null) ...[
-              const SizedBox(height: 12),
-              _ConfirmationCard(
-                action: _pendingAction!,
-                accent: accent,
-                saving: _saving,
-                onSelectAlertMode: (mode) {
-                  final draft = _pendingAction?.createDraft;
-                  if (draft == null) return;
-                  setState(() {
-                    _pendingAction = _pendingAction!.withCreateDraft(
-                      draft.withAlertMode(
-                        mode,
-                        widget.coordinator.preferences,
-                        preserveSticky: _stickyManuallyToggled,
+                const SizedBox(height: 12),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('assistant_prompt_field'),
+                        controller: _promptController,
+                        maxLines: 3,
+                        minLines: 1,
+                        textInputAction: TextInputAction.done,
+                        onChanged: _onPromptChanged,
+                        onSubmitted: (_) => _parseCurrentInput(),
+                        decoration: const InputDecoration(
+                          labelText: 'Describe a Reminder or shortcut',
+                          hintText: 'e.g. "pay fees in 20m", "stretch every 2h", "what is due?"',
+                        ),
                       ),
-                    );
-                  });
-                },
-                onToggleSticky: () {
-                  final draft = _pendingAction?.createDraft;
-                  if (draft == null) return;
-                  setState(() {
-                    _stickyManuallyToggled = true;
-                    _pendingAction = _pendingAction!.withCreateDraft(
-                      draft.copyWith(
-                        sticky: !draft.sticky,
-                        hasExplicitSticky: true,
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filledTonal(
+                      key: const Key('assistant_mic_button'),
+                      tooltip: _speechStatus == SpeechStatus.listening
+                          ? 'Stop dictation'
+                          : 'Dictate on-device',
+                      onPressed: (_saving || _thinking)
+                          ? null
+                          : _toggleMicrophone,
+                      style: IconButton.styleFrom(
+                        backgroundColor: _speechStatus == SpeechStatus.listening
+                            ? TooDooColors.urgencyCoral.withValues(alpha: 0.22)
+                            : TooDooColors.surfaceElevated,
+                        foregroundColor: _speechStatus == SpeechStatus.listening
+                            ? TooDooColors.urgencyCoral
+                            : accent,
+                        minimumSize: const Size(48, 48),
                       ),
-                    );
-                  });
-                },
-                onConfirm: _confirmPendingAction,
-                onEditInSheet: _pendingAction!.canEditSingleInSheet
-                    ? () => _openEditInSheetForAction(_pendingAction!)
-                    : null,
-                onCancel: () => setState(() {
-                  _pendingAction = null;
-                  _stickyManuallyToggled = false;
-                  _statusNote =
-                      'Draft canceled. Edit prompt and preview again.';
-                }),
-              ),
-            ],
-          ],
-        ),
-      ),
+                      icon: Icon(
+                        _speechStatus == SpeechStatus.listening
+                            ? Icons.stop_rounded
+                            : Icons.mic_none_rounded,
+                      ),
+                    ),
+                  ],
+                ),
+                if (_speechStatus == SpeechStatus.offlinePackMissing) ...[
+                  const SizedBox(height: 10),
+                  RetroSurfaceCard(
+                    key: const Key('assistant_offline_pack_notice'),
+                    borderColor: TooDooColors.amberAccent.withValues(
+                      alpha: 0.7,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          _speechMessage ?? 'On-device speech pack not installed. TooDoo refuses cloud STT to keep audio private — download an offline voice pack or type manually.',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: TooDooColors.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton(
+                            key: const Key(
+                              'assistant_install_speech_pack_button',
+                            ),
+                            onPressed: () => widget.coordinator.speechBridge
+                                .openOfflineSpeechPackSettings(),
+                            child: const Text('Install Offline Speech Pack'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ] else if (_speechStatus == SpeechStatus.permissionDenied ||
+                    _speechStatus == SpeechStatus.error) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _speechMessage ??
+                              (_speechStatus == SpeechStatus.permissionDenied
+                                  ? 'Microphone access denied. Enable it in App Settings or type manually.'
+                                  : 'On-device dictation unavailable. Type manually or try again.'),
+                          key: const Key('assistant_speech_status_note'),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: TooDooColors.amberAccent,
+                          ),
+                        ),
+                      ),
+                      if (_speechStatus == SpeechStatus.permissionDenied) ...[
+                        const SizedBox(width: 8),
+                        OutlinedButton(
+                          key: const Key('assistant_open_app_settings_button'),
+                          onPressed: () =>
+                              widget.coordinator.speechBridge.openAppSettings(),
+                          child: const Text('App Settings'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton(
+                        key: const Key('assistant_parse_button'),
+                        onPressed: (_saving || _thinking)
+                            ? null
+                            : _parseCurrentInput,
+                        child: const Text('Preview'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      key: const Key('assistant_refine_ai_button'),
+                      onPressed: (_saving || _thinking)
+                          ? null
+                          : _handleRefineWithAi,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: TooDooColors.textPrimary,
+                        side: const BorderSide(color: TooDooColors.border),
+                      ),
+                      child: Text(_thinking ? 'Thinking...' : 'Refine with AI'),
+                    ),
+                  ],
+                ),
+                if (proxyUsable && !byokConfigured && quotaStatus != null) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      key: const Key('assistant_proxy_quota_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color:
+                            (quotaStatus.isExhausted
+                                    ? TooDooColors.urgencyCoral
+                                    : accent)
+                                .withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color:
+                              (quotaStatus.isExhausted
+                                      ? TooDooColors.urgencyCoral
+                                      : accent)
+                                  .withValues(alpha: 0.6),
+                        ),
+                      ),
+                      child: Text(
+                        quotaStatus.describeLabel(),
+                        style: TooDooTheme.monoNumeric.copyWith(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: quotaStatus.isExhausted
+                              ? TooDooColors.urgencyCoral
+                              : accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                if (_statusNote != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    _statusNote!,
+                    key: const Key('assistant_status_note'),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: TooDooColors.textMuted,
+                    ),
+                  ),
+                ],
+                if (_manualHandoffDraft != null) ...[
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton(
+                      key: const Key('assistant_manual_handoff_button'),
+                      onPressed: () => Navigator.of(context).pop(
+                        AssistantSheetResult.editInSheet(_manualHandoffDraft!),
+                      ),
+                      child: const Text('Edit in Sheet'),
+                    ),
+                  ),
+                ],
+                if (_clarification != null) ...[
+                  const SizedBox(height: 12),
+                  RetroSurfaceCard(
+                    key: const Key('assistant_clarification_card'),
+                    borderColor: accent.withValues(alpha: 0.6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          _clarification!.question,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: TooDooColors.textPrimary,
+                          ),
+                        ),
+                        if (_clarification!.quickReplyChips.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (
+                                var i = 0;
+                                i < _clarification!.quickReplyChips.length;
+                                i++
+                              )
+                                ActionChip(
+                                  key: Key('assistant_clarification_chip_$i'),
+                                  label: Text(
+                                    _clarification!.quickReplyChips[i],
+                                  ),
+                                  backgroundColor: TooDooColors.surfaceElevated,
+                                  side: const BorderSide(
+                                    color: TooDooColors.border,
+                                  ),
+                                  labelStyle: const TextStyle(
+                                    fontSize: 12,
+                                    color: TooDooColors.textPrimary,
+                                  ),
+                                  onPressed: _thinking
+                                      ? null
+                                      : () => _selectClarificationChip(
+                                          _clarification!.quickReplyChips[i],
+                                        ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                if (_querySummary != null) ...[
+                  const SizedBox(height: 12),
+                  RetroSurfaceCard(
+                    key: const Key('assistant_query_results_card'),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          _querySummary!.summaryLabel,
+                          style: TooDooTheme.monoNumeric.copyWith(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: accent,
+                          ),
+                        ),
+                        for (final item in _querySummary!.matches.take(8)) ...[
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  item.title,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: TooDooColors.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                '${_formatStateLabel(item.state)} · ${formatDateTimeStamp(item.nextTriggerAt)}',
+                                style: TooDooTheme.monoNumeric.copyWith(
+                                  fontSize: 10,
+                                  color: TooDooColors.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                if (_pendingAction != null) ...[
+                  const SizedBox(height: 12),
+                  _ConfirmationCard(
+                    action: _pendingAction!,
+                    accent: accent,
+                    saving: _saving,
+                    onSelectAlertMode: (mode) {
+                      final draft = _pendingAction?.createDraft;
+                      if (draft == null) return;
+                      setState(() {
+                        _pendingAction = _pendingAction!.withCreateDraft(
+                          draft.withAlertMode(
+                            mode,
+                            widget.coordinator.preferences,
+                            preserveSticky: _stickyManuallyToggled,
+                          ),
+                        );
+                      });
+                    },
+                    onToggleSticky: () {
+                      final draft = _pendingAction?.createDraft;
+                      if (draft == null) return;
+                      setState(() {
+                        _stickyManuallyToggled = true;
+                        _pendingAction = _pendingAction!.withCreateDraft(
+                          draft.copyWith(
+                            sticky: !draft.sticky,
+                            hasExplicitSticky: true,
+                          ),
+                        );
+                      });
+                    },
+                    onConfirm: _confirmPendingAction,
+                    onEditInSheet: _pendingAction!.canEditSingleInSheet
+                        ? () => _openEditInSheetForAction(_pendingAction!)
+                        : null,
+                    onCancel: () => setState(() {
+                      _pendingAction = null;
+                      _stickyManuallyToggled = false;
+                      _statusNote =
+                          'Draft canceled. Edit prompt and preview again.';
+                    }),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }
