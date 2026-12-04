@@ -44,3 +44,7 @@ app.*.map.json
 /android/app/release
 /android/local.properties
 .widget_preview/
+
+# Exact toolchain checkout (pinned in exact-toolchain.json) and its build output
+/.exact-toolchain/
+/.exact/

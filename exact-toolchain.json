@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/expo/exact",
+  "commit": "80dcb8a5e0904369b9548b7a813c79c1b07e9acb",
+  "checkout": ".exact-toolchain/exact",
+  "bun": "1.4.2",
+  "rust": "1.100.1",
+  "androidNdk": "28.2.13676358"
+}
