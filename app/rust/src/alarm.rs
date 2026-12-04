@@ -26,7 +26,13 @@ pub const REQUIRED_PERMISSIONS: &[&str] = &[
     "POST_NOTIFICATIONS",
     "SCHEDULE_EXACT_ALARM",
     "RECEIVE_BOOT_COMPLETED",
+    "WAKE_LOCK",
+    "VIBRATE",
+    "FOREGROUND_SERVICE",
+    "FOREGROUND_SERVICE_MEDIA_PLAYBACK",
 ];
+/// Declared in the manifest, but asked for the first time the feature is used.
+pub const RUNTIME_PERMISSIONS: &[&str] = &["RECORD_AUDIO"];
 pub const FORBIDDEN_PERMISSIONS: &[&str] = &[
     "USE_EXACT_ALARM",
     "USE_FULL_SCREEN_INTENT",
@@ -409,22 +415,64 @@ mod tests {
 
     #[test]
     fn the_manifest_audit_flags_forbidden_permissions_and_missing_ones() {
-        let compliant = r#"
-            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
-            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-        "#;
-        assert!(permission_audit(compliant).is_empty());
+        let compliant = REQUIRED_PERMISSIONS
+            .iter()
+            .map(|name| format!("<uses-permission android:name=\"android.permission.{name}\"/>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(permission_audit(&compliant).is_empty());
 
-        let lax = r#"
-            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
-            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
-            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-        "#;
+        let lax = format!(
+            "{compliant}\n<uses-permission android:name=\"android.permission.USE_EXACT_ALARM\"/>"
+        );
         assert_eq!(
-            permission_audit(lax),
+            permission_audit(&lax),
             vec![PermissionFinding::Forbidden("USE_EXACT_ALARM")]
         );
+
+        let thin = "<uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\"/>";
+        let findings = permission_audit(thin);
+        assert_eq!(findings.len(), REQUIRED_PERMISSIONS.len() - 1);
+        assert!(findings
+            .iter()
+            .all(|finding| matches!(finding, PermissionFinding::Missing(_))));
+    }
+
+    #[test]
+    fn the_play_data_safety_inventory_names_only_permissions_this_policy_allows() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/play-store/data-safety-inventory.md"
+        );
+        let doc = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("the data safety inventory must be readable: {error}"));
+        let known = REQUIRED_PERMISSIONS
+            .iter()
+            .chain(RUNTIME_PERMISSIONS.iter())
+            .copied()
+            .collect::<Vec<_>>();
+        let mut named = 0;
+        for cell in doc.split('`').skip(1).step_by(2) {
+            for part in cell.split(['/', ',', ' ']) {
+                let name = part.trim().trim_start_matches("android.permission.");
+                let permission_shaped = name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                    && (name.contains('_') || name == "VIBRATE");
+                if !permission_shaped {
+                    continue;
+                }
+                named += 1;
+                assert!(
+                    known.contains(&name),
+                    "the inventory names {name}, which the alarm policy does not allow"
+                );
+            }
+        }
+        assert!(named >= 4, "the inventory must name its permissions: saw {named}");
+        for forbidden in FORBIDDEN_PERMISSIONS {
+            assert!(
+                !doc.contains(forbidden),
+                "the inventory must not promise {forbidden}"
+            );
+        }
     }
 }
