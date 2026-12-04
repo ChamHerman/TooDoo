@@ -22,6 +22,8 @@ pub(crate) const SELECT_LIVE_REMINDERS: &str = "SELECT id, title, kind, state, d
 
 pub(crate) const SELECT_SETTINGS: &str = "SELECT key, value FROM settings ORDER BY key";
 
+pub(crate) const SET_QUIET: &str = "UPDATE settings SET value = ? WHERE key = 'quiet_hours'";
+
 pub(crate) const SELECT_REMINDER: &str = "SELECT id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at FROM reminders WHERE id = ?";
 
 pub(crate) const INSERT_REMINDER: &str = "INSERT INTO reminders(id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)";

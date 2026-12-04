@@ -331,6 +331,21 @@ impl DataSource for Toodoo {
                 store.observe_external_read();
                 Ok(storage::read(Self::read_commands()))
             }
+            "setQuiet" => {
+                let enabled = args.first().and_then(Value::as_bool).unwrap_or(false);
+                let start = args.get(1).map(|value| number_or(value, 0)).unwrap_or(0);
+                let end = args.get(2).map(|value| number_or(value, 0)).unwrap_or(0);
+                let alarm = args.get(3).and_then(Value::as_str).unwrap_or("downgrade_to_silent");
+                let normal = args
+                    .get(4)
+                    .and_then(Value::as_str)
+                    .unwrap_or("post_silently_and_pause_nags");
+                store.observe_external_read();
+                Ok(storage::transaction(vec![storage::execute(
+                    storage::SET_QUIET,
+                    json!([quiet_json(enabled, start, end, alarm, normal)]),
+                )]))
+            }
             "add" => {
                 let text = args.first().and_then(Value::as_str).unwrap_or_default();
                 let now = self.instant(args, 1);
@@ -404,6 +419,10 @@ impl DataSource for Toodoo {
                 Err(message) => answer_flag(false, &message),
             })),
             "act" => self.parse_act(args, outcome),
+            "setQuiet" => Ok(Answer::Now(match storage::response(outcome) {
+                Ok(_) => answer_flag(true, ""),
+                Err(message) => answer_flag(false, &message),
+            })),
             _ => Err(DataError::UnknownSource(source.into())),
         }
     }
@@ -411,6 +430,18 @@ impl DataSource for Toodoo {
 
 fn answer_flag(ok: bool, message: &str) -> Value {
     Value::record(vec![Value::Bool(ok), Value::str(message)])
+}
+
+fn number_or(value: &Value, fallback: i64) -> i64 {
+    value.as_number().map(|number| number as i64).unwrap_or(fallback)
+}
+
+/// The stored shape of `settings.quiet_hours`; the two behaviour names are the
+/// snake_case spellings the model serializes, so a round trip keeps them.
+fn quiet_json(enabled: bool, start: i64, end: i64, alarm: &str, normal: &str) -> String {
+    format!(
+        r#"{{"enabled":{enabled},"start_minutes":{start},"end_minutes":{end},"alarm_behavior":"{alarm}","normal_and_nag_behavior":"{normal}"}}"#
+    )
 }
 
 fn apply_verb(reminder: &mut Reminder, verb: Verb, now: Millis) -> Result<(), String> {

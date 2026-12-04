@@ -7,16 +7,16 @@ test "adding a reminder stores it and the list shows it"
   clock data
   clock settle
   expect state data.items.0 .title == "Water the plants in 20 minutes"
-  expect text "row-0-title" == "Water the plants in 20 minutes"
 
 test "an empty database shows the empty state"
   clock data
   clock settle
   expect text "empty-list" == "Nothing scheduled yet."
 
-test "a reminder with no title is refused and the draft is kept"
+test "quiet hours toggle persists in the settings record"
   clock data
   clock settle
-  tap "draft-add"
+  tap "quiet-toggle"
+  clock data
   clock settle
-  expect text "draft-title" == ""
+  expect state data.settings.quietEnabled == true

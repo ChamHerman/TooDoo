@@ -269,3 +269,30 @@ fn a_second_boot_is_idempotent() {
     assert_eq!(items(&fourth).len(), 1, "{fourth:?}");
     assert_eq!(item_id(&items(&third)[0]), item_id(&items(&fourth)[0]));
 }
+
+#[test]
+fn quiet_hours_toggle_survives_a_restart() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+
+    let before = app.boot();
+    assert_eq!(settings(&before)[1], Value::Bool(false), "{before:?}");
+
+    let reply = app.call(
+        "setQuiet",
+        vec![
+            Value::Bool(true),
+            Value::Number(1320.0),
+            Value::Number(390.0),
+            Value::str("downgrade_to_silent"),
+            Value::str("post_silently_and_pause_nags"),
+        ],
+    );
+    assert!(accepted(&reply), "{reply:?}");
+
+    let after = app.boot();
+    let quiet = settings(&after);
+    assert_eq!(quiet[1], Value::Bool(true), "{after:?}");
+    assert_eq!(quiet[2], Value::Number(1320.0));
+    assert_eq!(quiet[3], Value::Number(390.0));
+}
