@@ -1,0 +1,30 @@
+{
+  "$schema": "../.exact-toolchain/exact/scripts/app.schema.json",
+  "name": "TooDoo",
+  "short_name": "TooDoo",
+  "id": "com.toodoo.app",
+  "start_url": "/",
+  "display": "standalone",
+  "app": {
+    "id": "com.toodoo.app",
+    "name": "TooDoo"
+  },
+  "host": {
+    "ios": {
+      "minimumOS": "17.0",
+      "deviceFamily": [
+        "iphone",
+        "ipad"
+      ]
+    },
+    "macos": {
+      "minimumOS": "14.0",
+      "window": {
+        "width": 420,
+        "height": 780,
+        "minWidth": 320,
+        "minHeight": 480
+      }
+    }
+  }
+}
