@@ -11,6 +11,12 @@
 # Usage (from a WSL 2 Ubuntu / Linux / macOS host):
 #   scripts/setup-exact.sh            # install, then exact setup
 #   scripts/setup-exact.sh --check    # only report what exact setup would do
+#
+# Bumping the pin: put the new full 40-character SHA in exact-toolchain.json
+# (and raise bun / rust / androidNdk if the candidate's manifests raise their
+# floor), then run --check and `scripts/parity-gates.sh`. Gate 0 fails when
+# the pin and the checkout disagree, so a half-done bump cannot pass quietly.
+# Commit exact-toolchain.json on its own, with the SHA in the message.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
