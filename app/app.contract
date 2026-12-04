@@ -22,11 +22,6 @@ shape Card
   due: string
   matched: string
 // The health banner and the rows behind it.
-shape Health
-  alarmBlocked: bool
-  batteryOff: bool
-  oem: string
-  guidance: string
 shape QuietView
   enabled: bool
   active: bool
@@ -50,6 +45,10 @@ shape SettingsView
   alarmBehavior: string
   normalBehavior: string
   utcOffset: number
+  // Non-secret provider config; the API key never reaches the data module.
+  byokPreset: string
+  byokBaseUrl: string
+  byokModel: string
 // The one answer boot and snapshot give: the live list and the settings record.
 shape Snapshot
   items: ItemRow[]
@@ -67,6 +66,19 @@ shape BackupFile
 shape TimeNow
   epochAtZero: number
   utcOffset: number
+shape ByokView
+  preset: string
+  baseUrl: string
+  model: string
+shape ByokForm
+  preset: string
+  baseUrl: string
+  model: string
+shape Health
+  alarmBlocked: bool
+  batteryOff: bool
+  oem: string
+  guidance: string
 
 fn draftDue(d: Draft): string = d.recurring ? "Every day" : `${d.minutes} min from now`
 fn cardSummary(c: Card): string = c.matched == "" ? "No date found — add one" : `Understood: ${c.matched}`
@@ -86,6 +98,12 @@ component TooDoo
   // Backup: an export reads every table and answers the JSON an import takes back.
   mutation exported as shape BackupFile refreshes data
   mutation imported as shape Reply refreshes data, history
+  // BYOK: the provider preset, base URL and model persist; the key stays in the screen.
+  mutation byokSaved as shape Reply refreshes data
+  mutation byokChecked as shape Reply
+  derive byokNote = match byokSaved { case some(reply) => reply.ok ? reply.message : reply.message, case none => "" }
+  derive byokCheck = match byokChecked { case some(reply) => reply.message, case none => "" }
+  derive provider = ByokView(preset=data.settings.byokPreset, baseUrl=data.settings.byokBaseUrl, model=data.settings.byokModel)
   derive backupText = match exported { case some(file) => file.file, case none => "" }
   derive restoreNote = match imported { case some(reply) => reply.message, case none => "" }
   // The last refusal, under the quick-add field until the next write succeeds.
@@ -98,6 +116,25 @@ component TooDoo
   state banner = true
   state importText = ""
   state confirmRestore = false
+  state byokForm = ByokForm(preset="openrouter", baseUrl="", model="")
+  state apiKey = ""
+  state keyNote = ""
+
+  action changePreset(value: string)
+    byokForm = ByokForm(preset=value, baseUrl=byokForm.baseUrl, model=byokForm.model)
+  action changeBaseUrl(value: string)
+    byokForm = ByokForm(preset=byokForm.preset, baseUrl=value, model=byokForm.model)
+  action changeModel(value: string)
+    byokForm = ByokForm(preset=byokForm.preset, baseUrl=byokForm.baseUrl, model=value)
+  action changeKey(value: string)
+    apiKey = value
+  action saveProvider
+    send byokSaved = setByok(byokForm.preset, byokForm.baseUrl, byokForm.model)
+  action checkProvider
+    send byokChecked = assessByok(byokForm.baseUrl)
+  action clearKey
+    apiKey = ""
+    keyNote = "Key cleared from this screen. It is never stored in SQLite or backups."
 
   action changeTitle(value: string)
     draft = Draft(draft, title=value)
@@ -243,3 +280,33 @@ component TooDoo
                 text "Replace" font-size=13 color="light-dark(#ffffff, #000000)"
               button press=cancelRestore testId="backup-cancel" padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
                 text "Cancel" font-size=13
+      column gap=8 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10 testId="byok-card"
+        text "Assistant provider" font-size=13 color="-exact-secondary-label"
+        text "Bring your own key. The key stays on this screen and is never written to the database or to a backup." font-size=12 color="-exact-secondary-label"
+        if provider.baseUrl != ""
+          text `Saved: ${provider.preset} · ${provider.baseUrl} · ${provider.model}` font-size=12 testId="byok-saved"
+        row gap=6 flex-wrap="wrap"
+          button press=changePreset("openai") testId="byok-preset-openai" padding=6 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+            text "OpenAI" font-size=12
+          button press=changePreset("anthropic") testId="byok-preset-anthropic" padding=6 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+            text "Anthropic" font-size=12
+          button press=changePreset("openrouter") testId="byok-preset-openrouter" padding=6 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+            text "OpenRouter" font-size=12
+          button press=changePreset("custom") testId="byok-preset-custom" padding=6 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+            text "Custom" font-size=12
+        input value=byokForm.baseUrl input=changeBaseUrl placeholder="https://api.example.com/v1" testId="byok-base-url" padding=8 font-size=13 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+        input value=byokForm.model input=changeModel placeholder="Model name" testId="byok-model" padding=8 font-size=13 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+        input type="password" value=apiKey input=changeKey placeholder="API key (this screen only)" testId="byok-key" padding=8 font-size=13 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+        row gap=8 align-items="center" flex-wrap="wrap"
+          button press=saveProvider testId="byok-save" padding=8 background-color="AccentColor" border-radius=8
+            text "Save provider" font-size=13 color="light-dark(#ffffff, #000000)"
+          button press=checkProvider disabled=(byokForm.baseUrl == "") testId="byok-check" padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+            text "Check URL" font-size=13
+          button press=clearKey testId="byok-clear-key" padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+            text "Clear key" font-size=13
+        if byokNote != ""
+          text byokNote testId="byok-note" font-size=12 color="-exact-secondary-label"
+        if byokCheck != ""
+          text byokCheck testId="byok-check-note" font-size=12 color="-exact-secondary-label"
+        if keyNote != ""
+          text keyNote testId="byok-key-note" font-size=12 color="-exact-secondary-label"

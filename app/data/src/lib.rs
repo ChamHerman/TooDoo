@@ -36,7 +36,9 @@ use serde_json::{json, Value as Json};
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 use toodoo_core::backup::{self, BackupSnapshot};
+use toodoo_core::byok;
 use toodoo_core::model::{
+    ByokConfig, ByokPreset,
     AlertMode, AnchorMode, IntervalUnit, Occurrence, Preferences, QuietAlarmBehavior, QuietHours,
     QuietNormalAndNagBehavior, Reminder, ReminderKind, ReminderState, ScheduleRule,
 };
@@ -108,6 +110,7 @@ pub struct Toodoo {
     boot: Option<BootPhase>,
     actions: Vec<PendingAction>,
     backups: VecDeque<BackupCall>,
+    byok_writes: VecDeque<String>,
 }
 
 impl Default for Toodoo {
@@ -131,6 +134,7 @@ impl Toodoo {
             boot: None,
             actions: Vec::new(),
             backups: VecDeque::new(),
+            byok_writes: VecDeque::new(),
         }
     }
 
@@ -489,6 +493,56 @@ impl DataSource for Toodoo {
                     json!([quiet_json(enabled, start, end, alarm, normal)]),
                 )]))
             }
+            "setByok" => {
+                let preset = args.first().and_then(Value::as_str).unwrap_or("openai");
+                let base_url = args.get(1).and_then(Value::as_str).unwrap_or_default().trim();
+                let model = args.get(2).and_then(Value::as_str).unwrap_or_default().trim();
+                let Some(preset) = byok_preset_from_name(preset) else {
+                    return Ok(Answer::Now(answer_flag(false, "Pick a known provider preset.")));
+                };
+                if base_url.is_empty() || model.is_empty() {
+                    return Ok(Answer::Now(answer_flag(
+                        false,
+                        "A base URL and a model name are required.",
+                    )));
+                }
+                let assessment = byok::assess_endpoint(base_url);
+                if !assessment.allowed {
+                    return Ok(Answer::Now(answer_flag(
+                        false,
+                        assessment.reason.as_deref().unwrap_or("That endpoint is refused."),
+                    )));
+                }
+                let config = ByokConfig {
+                    preset,
+                    base_url: base_url.to_string(),
+                    model: model.to_string(),
+                };
+                let text = serde_json::to_string(&config).map_err(|error| {
+                    DataError::Unavailable(format!("The provider did not serialize: {error}"))
+                })?;
+                self.byok_writes.push_back("Provider saved.".to_string());
+                store.observe_external_read();
+                Ok(storage::transaction(vec![storage::execute(
+                    storage::PUT_SETTING,
+                    json!(["byok", text]),
+                )]))
+            }
+            "assessByok" => {
+                let base_url = args.first().and_then(Value::as_str).unwrap_or_default();
+                let assessment = byok::assess_endpoint(base_url);
+                let message = assessment.reason.unwrap_or_else(|| {
+                    if assessment.cleartext_lan {
+                        "Allowed: local network over http.".to_string()
+                    } else {
+                        "Allowed: https endpoint.".to_string()
+                    }
+                });
+                Ok(Answer::Now(Value::record(vec![
+                    Value::Bool(assessment.allowed),
+                    Value::str(&message),
+                ])))
+            }
             "backupExport" => {
                 let now = self.instant(args, 0);
                 self.export_answer(now)
@@ -583,6 +637,16 @@ impl DataSource for Toodoo {
                 Err(message) => answer_flag(false, &message),
             })),
             "act" => self.parse_act(args, outcome),
+            "setByok" => {
+                let message = self
+                    .byok_writes
+                    .pop_front()
+                    .ok_or_else(|| DataError::Unavailable("A provider save was not expected.".into()))?;
+                Ok(Answer::Now(match storage::response(outcome) {
+                    Ok(_) => answer_flag(true, &message),
+                    Err(error) => answer_flag(false, &error),
+                }))
+            }
             "backupExport" => self.parse_export(outcome),
             "backupImport" => self.parse_import(outcome),
             "history" => {
@@ -593,6 +657,7 @@ impl DataSource for Toodoo {
                     schema_version: 1,
                     quiet: QuietHours::default(),
                     preferences: Preferences::default(),
+                    byok: None,
                 };
                 Ok(Answer::Now(
                     self.history_view(rows, &settings, now)
@@ -944,6 +1009,7 @@ struct Settings {
     schema_version: i64,
     quiet: QuietHours,
     preferences: Preferences,
+    byok: Option<ByokConfig>,
 }
 
 impl Settings {
@@ -952,6 +1018,7 @@ impl Settings {
             schema_version: 1,
             quiet: QuietHours::default(),
             preferences: Preferences::default(),
+            byok: None,
         };
         for row in rows {
             let cells = row
@@ -970,6 +1037,11 @@ impl Settings {
                         settings.preferences = preferences;
                     }
                 }
+                "byok" => {
+                    if let Ok(byok) = serde_json::from_str::<ByokConfig>(&value) {
+                        settings.byok = Some(byok);
+                    }
+                }
                 _ => {}
             }
         }
@@ -985,6 +1057,9 @@ impl Settings {
             Value::str(quiet_alarm_name(self.quiet.alarm_behavior)),
             Value::str(quiet_normal_name(self.quiet.normal_and_nag_behavior)),
             Value::Number(utc_offset_minutes as f64),
+            Value::str(self.byok.as_ref().map(|byok| byok_preset_name(byok.preset)).unwrap_or("")),
+            Value::str(self.byok.as_ref().map(|byok| byok.base_url.as_str()).unwrap_or("")),
+            Value::str(self.byok.as_ref().map(|byok| byok.model.as_str()).unwrap_or("")),
         ])
     }
 }
@@ -1025,5 +1100,24 @@ fn wall_clock() -> Millis {
     #[cfg(target_arch = "wasm32")]
     {
         0
+    }
+}
+
+fn byok_preset_name(preset: ByokPreset) -> &'static str {
+    match preset {
+        ByokPreset::Openai => "openai",
+        ByokPreset::Anthropic => "anthropic",
+        ByokPreset::Openrouter => "openrouter",
+        ByokPreset::Custom => "custom",
+    }
+}
+
+fn byok_preset_from_name(name: &str) -> Option<ByokPreset> {
+    match name {
+        "openai" => Some(ByokPreset::Openai),
+        "anthropic" => Some(ByokPreset::Anthropic),
+        "openrouter" => Some(ByokPreset::Openrouter),
+        "custom" => Some(ByokPreset::Custom),
+        _ => None,
     }
 }

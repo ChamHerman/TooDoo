@@ -83,7 +83,7 @@ pub(crate) const DELETE_OCCURRENCE_DOCS: &str = "DELETE FROM occurrence_docs";
 pub(crate) const DELETE_ORPHAN_REMINDER_DOCS: &str =
     "DELETE FROM reminder_docs WHERE id NOT IN (SELECT id FROM reminders)";
 pub(crate) const DELETE_ORPHAN_RULE_DOCS: &str =
-    "DELETE FROM rule_docs WHERE id NOT IN (SELECT id FROM reminders)";
+    "DELETE FROM rule_docs WHERE id NOT IN (SELECT id || '-rule' FROM reminders)";
 pub(crate) const DELETE_ORPHAN_OCCURRENCE_DOCS: &str =
     "DELETE FROM occurrence_docs WHERE reminder_id NOT IN (SELECT id FROM reminders)";
 

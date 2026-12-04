@@ -175,7 +175,7 @@ fn boot_on_a_fresh_database_creates_the_schema_and_answers_empty() {
 
     assert!(items(&loaded).is_empty(), "{loaded:?}");
     let settings = settings(&loaded);
-    assert_eq!(settings.len(), 7, "{settings:?}");
+    assert_eq!(settings.len(), 10, "{settings:?}");
     assert_eq!(settings[0], Value::Number(1.0), "schema version");
     assert_eq!(settings[1], Value::Bool(false), "quiet hours start disabled");
 }
@@ -495,4 +495,60 @@ fn a_backup_with_two_rows_of_one_id_is_refused() {
     let refused = import_call(&mut app, &doubled.to_string());
     assert!(!accepted(&refused), "duplicate ids are refused: {refused:?}");
     assert_eq!(items(&app.boot()).len(), 1, "the old row stays");
+}
+
+#[test]
+fn byok_config_persists_but_exports_never_carry_it() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+
+    let refused = app.call(
+        "setByok",
+        vec![Value::str("openai"), Value::str("http://api.example.com"), Value::str("gpt")],
+    );
+    assert!(!accepted(&refused), "public http is refused: {refused:?}");
+    assert_eq!(settings(&app.boot())[7], Value::str(""), "nothing saved");
+
+    let saved = app.call(
+        "setByok",
+        vec![Value::str("openrouter"), Value::str("https://openrouter.ai/api"), Value::str("claude")],
+    );
+    assert!(accepted(&saved), "{saved:?}");
+    assert_eq!(settings(&app.boot())[7], Value::str("openrouter"));
+    assert_eq!(
+        settings(&app.boot())[8],
+        Value::str("https://openrouter.ai/api")
+    );
+
+    let relaunched = App::open(&root);
+    let mut relaunched = relaunched;
+    assert_eq!(
+        settings(&relaunched.boot())[7],
+        Value::str("openrouter"),
+        "byok survives a restart"
+    );
+
+    let exported = export_call(&mut relaunched);
+    assert!(
+        !exported.contains("byokConfig"),
+        "an export never carries provider config: {exported}"
+    );
+}
+
+#[test]
+fn a_live_rule_survives_a_history_read_and_the_next_export() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    assert!(accepted(&import_call(&mut app, FLUTTER_BACKUP_V1)));
+    let id = item_id(&items(&app.boot())[0]);
+    assert!(accepted(&app.act(&id, "snooze")));
+
+    let _ = app.call("history", vec![Value::Number(NOW as f64)]);
+    let exported = export_call(&mut app);
+    let parsed: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let rules = parsed["scheduleRules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1, "a live rule survives a history read: {exported}");
+    assert_eq!(rules[0]["reminder_id"], "rem-flutter-1");
 }

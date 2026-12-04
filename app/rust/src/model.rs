@@ -389,7 +389,7 @@ pub enum ByokPreset {
     Custom,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ByokConfig {
     pub preset: ByokPreset,
     pub base_url: String,

@@ -70,3 +70,14 @@ test "restore waits for pasted text and a confirmation"
   clock settle
   expect disabled "backup-restore"
   expect tree missing "backup-confirm"
+
+test "a saved provider shows in the card"
+  clock data
+  clock settle
+  type "byok-base-url" "https://openrouter.ai/api"
+  type "byok-model" "claude"
+  tap "byok-save"
+  clock data
+  clock settle
+  expect text "byok-note" == "Provider saved."
+  expect text "byok-saved" == "Saved: openrouter · https://openrouter.ai/api · claude"
