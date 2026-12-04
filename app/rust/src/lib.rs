@@ -5,6 +5,7 @@
 //! takes the current instant, so the whole domain is deterministic under test.
 
 pub mod backup;
+pub mod health;
 pub mod model;
 pub mod quick;
 pub mod quiet;
