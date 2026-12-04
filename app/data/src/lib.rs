@@ -519,10 +519,18 @@ impl DataSource for Toodoo {
             }
             "dismissHealth" => {
                 let codes = args.first().and_then(Value::as_str).unwrap_or_default();
+                let known = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                let mut merged: Vec<&str> = Vec::new();
+                for code in codes.split(',').chain(known.split(',')) {
+                    let code = code.trim();
+                    if !code.is_empty() && !merged.contains(&code) {
+                        merged.push(code);
+                    }
+                }
                 store.observe_external_read();
                 Ok(storage::transaction(vec![storage::execute(
                     storage::PUT_SETTING,
-                    json!(["health_dismissed", codes]),
+                    json!(["health_dismissed", merged.join(",")]),
                 )]))
             }
             "setByok" => {
@@ -574,18 +582,6 @@ impl DataSource for Toodoo {
                     Value::Bool(assessment.allowed),
                     Value::str(&message),
                 ])))
-            }
-            "health" => {
-                store.observe_external_read();
-                Ok(storage::read(vec![storage::query(storage::SELECT_SETTINGS, json!([]))]))
-            }
-            "dismissHealth" => {
-                let codes = args.first().and_then(Value::as_str).unwrap_or_default();
-                store.observe_external_read();
-                Ok(storage::transaction(vec![storage::execute(
-                    storage::PUT_SETTING,
-                    json!(["health_dismissed", codes]),
-                )]))
             }
             "backupExport" => {
                 let now = self.instant(args, 0);
@@ -1208,6 +1204,8 @@ fn health_view(settings: &Settings) -> Value {
             Value::str(""),
             Value::str(""),
             Value::str(""),
+            Value::str(""),
+            Value::str(&settings.health_dismissed.join(",")),
         ]);
     };
     let findings = health::evaluate(facts);
@@ -1232,5 +1230,6 @@ fn health_view(settings: &Settings) -> Value {
         Value::str(&detail),
         Value::str(&codes),
         Value::str(guide),
+        Value::str(&settings.health_dismissed.join(",")),
     ])
 }

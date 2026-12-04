@@ -80,6 +80,7 @@ shape HealthView
   detail: string
   codes: string
   guide: string
+  dismissed: string
 
 fn draftDue(d: Draft): string = d.recurring ? "Every day" : `${d.minutes} min from now`
 fn cardSummary(c: Card): string = c.matched == "" ? "No date found — add one" : `Understood: ${c.matched}`
@@ -166,7 +167,7 @@ component TooDoo
   // Dismissing stores the codes the banner showed; a new problem brings it back.
   action dismissBanner
     showSteps = false
-    send healthHidden = dismissHealth(healthCheck.codes)
+    send healthHidden = dismissHealth(healthCheck.codes, healthCheck.dismissed)
   action toggleQuiet
     send quietWrote = setQuiet(not data.settings.quietEnabled, data.settings.quietStartMinutes, data.settings.quietEndMinutes, data.settings.alarmBehavior, data.settings.normalBehavior)
   action restoreRow(id: string)
@@ -210,7 +211,6 @@ component TooDoo
           if showSteps
             column gap=6 padding=10 background-color="light-dark(#ffffff, #000000)" border-radius=8 testId="health-steps"
               text "Do this on this phone" font-size=12 font-weight=600
-              text healthCheck.detail font-size=12 color="-exact-secondary-label"
               if healthCheck.guide != ""
                 text healthCheck.guide testId="health-oem" font-size=12 color="-exact-secondary-label"
               button press=closeSteps testId="health-steps-close" padding=6 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
