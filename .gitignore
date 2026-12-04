@@ -51,3 +51,7 @@ app.*.map.json
 
 # Scratch: issue bodies pulled for the current task
 /.tickets/
+
+# Rust core build output and the machine-local crates mirror config
+/app/rust/target/
+/app/rust/.cargo/
