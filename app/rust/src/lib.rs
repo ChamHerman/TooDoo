@@ -4,6 +4,7 @@
 //! The crate holds no platform code and no clock of its own: every entry point
 //! takes the current instant, so the whole domain is deterministic under test.
 
+pub mod alarm;
 pub mod backup;
 pub mod byok;
 pub mod health;
