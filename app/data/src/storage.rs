@@ -30,14 +30,53 @@ pub(crate) const PURGE_TRASH: &str = "DELETE FROM reminders WHERE deleted_at IS 
 
 pub(crate) const SET_QUIET: &str = "UPDATE settings SET value = ? WHERE key = 'quiet_hours'";
 
-pub(crate) const SELECT_REMINDER: &str = "SELECT id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at FROM reminders WHERE id = ?";
-
 pub(crate) const INSERT_REMINDER: &str = "INSERT INTO reminders(id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)";
 
 pub(crate) const INSERT_RULE: &str = "INSERT INTO rules(id, kind, interval_value, interval_unit, anchor_millis, active_days, start_minute, end_minute) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
 
 pub(crate) const UPDATE_REMINDER: &str =
     "UPDATE reminders SET state = ?, due_millis = ?, deleted_at = ? WHERE id = ?";
+
+/// A reminder's full record as JSON, so Backup v1 can export and import every
+/// field the model owns. The narrow `reminders` columns stay the read index.
+pub(crate) const CREATE_REMINDER_DOCS: &str =
+    "CREATE TABLE IF NOT EXISTS reminder_docs (id TEXT PRIMARY KEY, payload TEXT NOT NULL)";
+
+pub(crate) const CREATE_RULE_DOCS: &str =
+    "CREATE TABLE IF NOT EXISTS rule_docs (id TEXT PRIMARY KEY, payload TEXT NOT NULL)";
+
+pub(crate) const CREATE_OCCURRENCE_DOCS: &str = "CREATE TABLE IF NOT EXISTS occurrence_docs (id TEXT PRIMARY KEY, reminder_id TEXT NOT NULL, payload TEXT NOT NULL)";
+
+pub(crate) const SEED_PREFERENCES: &str =
+    "INSERT OR IGNORE INTO settings(key, value) VALUES ('preferences', ?)";
+
+/// The read `act` uses: the narrow columns plus the row's full record, when
+/// one exists, so edits keep fields the narrow table does not carry.
+pub(crate) const SELECT_REMINDER_FULL: &str = "SELECT r.id, r.title, r.kind, r.state, r.due_millis, r.created_millis, r.alert_mode, r.sticky, r.rule_id, r.deleted_at, d.payload FROM reminders r LEFT JOIN reminder_docs d ON d.id = r.id WHERE r.id = ?";
+
+pub(crate) const SELECT_ALL_REMINDERS_FULL: &str = "SELECT r.id, r.title, r.kind, r.state, r.due_millis, r.created_millis, r.alert_mode, r.sticky, r.rule_id, r.deleted_at, d.payload FROM reminders r LEFT JOIN reminder_docs d ON d.id = r.id ORDER BY r.created_millis, r.id";
+
+pub(crate) const SELECT_ALL_RULE_DOCS: &str = "SELECT payload FROM rule_docs ORDER BY id";
+
+pub(crate) const SELECT_ALL_OCCURRENCE_DOCS: &str =
+    "SELECT payload FROM occurrence_docs ORDER BY id";
+
+pub(crate) const UPSERT_REMINDER_DOC: &str =
+    "INSERT OR REPLACE INTO reminder_docs(id, payload) VALUES (?, ?)";
+
+pub(crate) const UPSERT_RULE_DOC: &str =
+    "INSERT OR REPLACE INTO rule_docs(id, payload) VALUES (?, ?)";
+
+pub(crate) const UPSERT_OCCURRENCE_DOC: &str =
+    "INSERT OR REPLACE INTO occurrence_docs(id, reminder_id, payload) VALUES (?, ?, ?)";
+
+pub(crate) const PUT_SETTING: &str = "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)";
+
+pub(crate) const DELETE_REMINDERS: &str = "DELETE FROM reminders";
+pub(crate) const DELETE_RULES: &str = "DELETE FROM rules";
+pub(crate) const DELETE_REMINDER_DOCS: &str = "DELETE FROM reminder_docs";
+pub(crate) const DELETE_RULE_DOCS: &str = "DELETE FROM rule_docs";
+pub(crate) const DELETE_OCCURRENCE_DOCS: &str = "DELETE FROM occurrence_docs";
 
 pub(crate) fn query(statement: &str, params: Json) -> Json {
     json!({"kind": "query", "sql": statement, "params": params})

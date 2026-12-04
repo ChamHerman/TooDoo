@@ -33,10 +33,12 @@ mod storage;
 use exact_plan::Value;
 use exact_runner::{Answer, DataError, DataSource, Outcome, Store};
 use serde_json::{json, Value as Json};
+use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
+use toodoo_core::backup::{self, BackupSnapshot};
 use toodoo_core::model::{
-    AlertMode, AnchorMode, IntervalUnit, QuietAlarmBehavior, QuietHours, QuietNormalAndNagBehavior,
-    Reminder, ReminderKind, ReminderState, ScheduleRule,
+    AlertMode, AnchorMode, IntervalUnit, Occurrence, Preferences, QuietAlarmBehavior, QuietHours,
+    QuietNormalAndNagBehavior, Reminder, ReminderKind, ReminderState, ScheduleRule,
 };
 use toodoo_core::quick::{parse_quick, ParseOutcome};
 use toodoo_core::time::{self, Millis};
@@ -83,6 +85,13 @@ struct PendingAction {
     writing: bool,
 }
 
+/// A backup call waiting on SQLite: an export that reads every table, or an
+/// import whose transaction has already been accepted.
+enum BackupCall {
+    Export(Millis),
+    Imported(String),
+}
+
 /// Which boot request the next reply answers. Boot creates the schema in a
 /// write transaction and then reads; SQLite transactions carry no queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +107,7 @@ pub struct Toodoo {
     sequence: u64,
     boot: Option<BootPhase>,
     actions: Vec<PendingAction>,
+    backups: VecDeque<BackupCall>,
 }
 
 impl Default for Toodoo {
@@ -120,6 +130,7 @@ impl Toodoo {
             sequence: 0,
             boot: None,
             actions: Vec::new(),
+            backups: VecDeque::new(),
         }
     }
 
@@ -141,7 +152,14 @@ impl Toodoo {
             storage::execute(storage::CREATE_RULES, json!([])),
             storage::execute(storage::CREATE_SETTINGS, json!([])),
             storage::execute(storage::CREATE_REMINDERS_INDEX, json!([])),
+            storage::execute(storage::CREATE_REMINDER_DOCS, json!([])),
+            storage::execute(storage::CREATE_RULE_DOCS, json!([])),
+            storage::execute(storage::CREATE_OCCURRENCE_DOCS, json!([])),
             storage::execute(storage::SEED_SETTINGS, json!([DEFAULT_QUIET_HOURS])),
+            storage::execute(
+                storage::SEED_PREFERENCES,
+                json!([preferences_text(&Preferences::default())]),
+            ),
         ]
     }
 
@@ -203,23 +221,32 @@ impl Toodoo {
         Ok((reminder, rule))
     }
 
-    fn add_commands(reminder: &Reminder, rule: Option<&ScheduleRule>) -> Vec<Json> {
+    fn add_commands(
+        reminder: &Reminder,
+        rule: Option<&ScheduleRule>,
+    ) -> Result<Vec<Json>, String> {
         let due = reminder.due_at().unwrap_or(reminder.scheduled_at);
         let rule_id = rule.map(|rule| format!("{}-rule", rule.reminder_id));
-        let mut commands = vec![storage::execute(
-            storage::INSERT_REMINDER,
-            json!([
-                reminder.id,
-                reminder.title,
-                kind_name(reminder.kind),
-                state_name(reminder.state),
-                due,
-                reminder.created_at,
-                alert_name(reminder.alert_mode),
-                i64::from(reminder.sticky),
-                rule_id,
-            ]),
-        )];
+        let mut commands = vec![
+            storage::execute(
+                storage::INSERT_REMINDER,
+                json!([
+                    reminder.id,
+                    reminder.title,
+                    kind_name(reminder.kind),
+                    state_name(reminder.state),
+                    due,
+                    reminder.created_at,
+                    alert_name(reminder.alert_mode),
+                    i64::from(reminder.sticky),
+                    rule_id,
+                ]),
+            ),
+            storage::execute(
+                storage::UPSERT_REMINDER_DOC,
+                json!([reminder.id, record_text(reminder)?]),
+            ),
+        ];
         if let Some(rule) = rule {
             commands.push(storage::execute(
                 storage::INSERT_RULE,
@@ -234,8 +261,12 @@ impl Toodoo {
                     1440,
                 ]),
             ));
+            commands.push(storage::execute(
+                storage::UPSERT_RULE_DOC,
+                json!([format!("{}-rule", rule.reminder_id), record_text(rule)?]),
+            ));
         }
-        commands
+        Ok(commands)
     }
 
     fn view(&self, reminders: &[Json], settings: &[Json], now: Millis) -> Result<Value, String> {
@@ -296,7 +327,7 @@ impl Toodoo {
             .as_array()
             .ok_or_else(|| DataError::Unavailable("A reminder row is not a cell list.".into()))?;
         let now = self.instant(args, 2);
-        let mut reminder = reminder_from_row(cells, now, self.utc_offset_minutes)?;
+        let mut reminder = reminder_from_cells(cells, now, self.utc_offset_minutes)?;
         if let Err(message) = apply_verb(&mut reminder, action.verb, now) {
             return Ok(Answer::Now(answer_flag(false, &message)));
         }
@@ -307,15 +338,99 @@ impl Toodoo {
             writing: true,
         });
         let deleted = reminder.deleted_at.map(Json::from).unwrap_or(Json::Null);
-        Ok(storage::transaction(vec![storage::execute(
-            storage::UPDATE_REMINDER,
-            json!([
-                state_name(reminder.state),
-                reminder.due_at().unwrap_or(reminder.scheduled_at),
-                deleted,
-                reminder.id,
-            ]),
-        )]))
+        let doc = record_text(&reminder)
+            .map_err(|message| DataError::Unavailable(format!("A reminder did not serialize: {message}")))?;
+        Ok(storage::transaction(vec![
+            storage::execute(
+                storage::UPDATE_REMINDER,
+                json!([
+                    state_name(reminder.state),
+                    reminder.due_at().unwrap_or(reminder.scheduled_at),
+                    deleted,
+                    reminder.id,
+                ]),
+            ),
+            storage::execute(storage::UPSERT_REMINDER_DOC, json!([reminder.id, doc])),
+        ]))
+    }
+
+    /// Reads every table and returns Backup v1 JSON.
+    fn export_answer(&mut self, now: Millis) -> Result<Answer, DataError> {
+        self.backups.push_back(BackupCall::Export(now));
+        Ok(storage::read(vec![
+            storage::query(storage::SELECT_ALL_REMINDERS_FULL, json!([])),
+            storage::query(storage::SELECT_ALL_RULE_DOCS, json!([])),
+            storage::query(storage::SELECT_ALL_OCCURRENCE_DOCS, json!([])),
+            storage::query(storage::SELECT_SETTINGS, json!([])),
+        ]))
+    }
+
+    fn parse_export(&mut self, outcome: Outcome) -> Result<Answer, DataError> {
+        let reply = storage::response(outcome).map_err(DataError::Unavailable)?;
+        let now = match self.backups.pop_front() {
+            Some(BackupCall::Export(now)) => now,
+            _ => return Err(DataError::Unavailable("An export was not expected.".into())),
+        };
+        let reminders = storage::result_rows(&reply, 3).map_err(DataError::Unavailable)?;
+        let rules = storage::result_rows(&reply, 2).map_err(DataError::Unavailable)?;
+        let occurrences = storage::result_rows(&reply, 1).map_err(DataError::Unavailable)?;
+        let settings = storage::result_rows(&reply, 0).map_err(DataError::Unavailable)?;
+
+        let settings = Settings::from_rows(&settings).map_err(DataError::Unavailable)?;
+        let mut records = Vec::with_capacity(reminders.len());
+        for row in reminders {
+            let cells = row
+                .as_array()
+                .ok_or_else(|| DataError::Unavailable("A reminder row is not a cell list.".into()))?;
+            records.push(reminder_from_cells(cells, now, self.utc_offset_minutes)?);
+        }
+        let rules = record_list::<ScheduleRule>(&rules)?;
+        let occurrences = record_list::<Occurrence>(&occurrences)?;
+        let snapshot = BackupSnapshot {
+            exported_at: now,
+            reminders: records,
+            rules,
+            occurrences,
+            quiet_hours: settings.quiet,
+            preferences: settings.preferences,
+            byok: None,
+        };
+        let text = backup::encode(&snapshot);
+        Ok(Answer::Now(Value::record(vec![Value::str(&text)])))
+    }
+
+    fn begin_import(&mut self, args: &[Value], store: &mut Store) -> Result<Answer, DataError> {
+        let raw = args.first().and_then(Value::as_str).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Ok(Answer::Now(answer_flag(false, "Paste a backup file first.")));
+        }
+        let snapshot = match backup::decode(raw) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return Ok(Answer::Now(answer_flag(false, &error.to_string()))),
+        };
+        let commands = match import_commands(&snapshot) {
+            Ok(commands) => commands,
+            Err(message) => return Ok(Answer::Now(answer_flag(false, &message))),
+        };
+        let count = snapshot.reminders.len();
+        let message = match count {
+            1 => "Imported 1 reminder.".to_string(),
+            other => format!("Imported {other} reminders."),
+        };
+        store.observe_external_read();
+        self.backups.push_back(BackupCall::Imported(message));
+        Ok(storage::transaction(commands))
+    }
+
+    fn parse_import(&mut self, outcome: Outcome) -> Result<Answer, DataError> {
+        let reply = storage::response(outcome);
+        match self.backups.pop_front() {
+            Some(BackupCall::Imported(message)) => Ok(Answer::Now(match reply {
+                Ok(_) => answer_flag(true, &message),
+                Err(error) => answer_flag(false, &error),
+            })),
+            _ => Err(DataError::Unavailable("An import was not expected.".into())),
+        }
     }
 }
 
@@ -362,14 +477,19 @@ impl DataSource for Toodoo {
                     json!([quiet_json(enabled, start, end, alarm, normal)]),
                 )]))
             }
+            "backupExport" => {
+                let now = self.instant(args, 0);
+                self.export_answer(now)
+            }
+            "backupImport" => self.begin_import(args, store),
             "add" => {
                 let text = args.first().and_then(Value::as_str).unwrap_or_default();
                 let now = self.instant(args, 1);
                 match self.plan_add(text, now) {
-                    Ok((reminder, rule)) => Ok(storage::transaction(Self::add_commands(
-                        &reminder,
-                        rule.as_ref(),
-                    ))),
+                    Ok((reminder, rule)) => match Self::add_commands(&reminder, rule.as_ref()) {
+                        Ok(commands) => Ok(storage::transaction(commands)),
+                        Err(message) => Ok(Answer::Now(answer_flag(false, &message))),
+                    },
                     Err(message) => Ok(Answer::Now(answer_flag(false, &message))),
                 }
             }
@@ -392,7 +512,7 @@ impl DataSource for Toodoo {
                     writing: false,
                 });
                 Ok(storage::read(vec![storage::query(
-                    storage::SELECT_REMINDER,
+                    storage::SELECT_REMINDER_FULL,
                     json!([id]),
                 )]))
             }
@@ -446,6 +566,8 @@ impl DataSource for Toodoo {
                 Err(message) => answer_flag(false, &message),
             })),
             "act" => self.parse_act(args, outcome),
+            "backupExport" => self.parse_export(outcome),
+            "backupImport" => self.parse_import(outcome),
             "history" => {
                 let reply = storage::response(outcome).map_err(DataError::Unavailable)?;
                 let now = self.instant(args, 0);
@@ -453,6 +575,7 @@ impl DataSource for Toodoo {
                 let settings = Settings {
                     schema_version: 1,
                     quiet: QuietHours::default(),
+                    preferences: Preferences::default(),
                 };
                 Ok(Answer::Now(
                     self.history_view(rows, &settings, now)
@@ -532,6 +655,96 @@ fn reminder_from_row(row: &[Json], now: Millis, offset: i32) -> Result<Reminder,
     reminder.deleted_at = deleted;
     reminder.snoozed_until = (state == ReminderState::Snoozed).then_some(due);
     Ok(reminder)
+}
+
+/// Reads a row the full-record read produced: the narrow cells first, then the
+/// stored JSON, so older rows without a record still load.
+fn reminder_from_cells(cells: &[Json], now: Millis, offset: i32) -> Result<Reminder, DataError> {
+    if let Some(payload) = cells.get(10) {
+        if let Ok(text) = storage::cell_text(payload) {
+            if let Ok(reminder) = serde_json::from_str::<Reminder>(&text) {
+                return Ok(reminder);
+            }
+        }
+    }
+    if cells.len() < 10 {
+        return Err(DataError::Unavailable(
+            "A reminder row has fewer columns than expected.".into(),
+        ));
+    }
+    reminder_from_row(&cells[..10], now, offset)
+}
+
+fn record_text<T: serde::Serialize>(record: &T) -> Result<String, String> {
+    serde_json::to_string(record).map_err(|error| error.to_string())
+}
+
+fn preferences_text(preferences: &Preferences) -> String {
+    serde_json::to_string(preferences).unwrap_or_else(|_| "{}".into())
+}
+
+fn record_list<T: serde::de::DeserializeOwned>(rows: &[Json]) -> Result<Vec<T>, DataError> {
+    let mut records = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cells = row
+            .as_array()
+            .ok_or_else(|| DataError::Unavailable("A row is not a cell list.".into()))?;
+        let payload = cells
+            .first()
+            .ok_or_else(|| DataError::Unavailable("A row has no payload.".into()))?;
+        let text = storage::cell_text(payload).map_err(DataError::Unavailable)?;
+        let record = serde_json::from_str::<T>(&text).map_err(|error| {
+            DataError::Unavailable(format!("A stored record is not readable: {error}"))
+        })?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Everything an import writes, in one transaction: the narrow rows the list
+/// reads, the full records, occurrences and preferences, after clearing the
+/// state the snapshot replaces.
+fn import_commands(snapshot: &BackupSnapshot) -> Result<Vec<Json>, String> {
+    let mut commands = vec![
+        storage::execute(storage::DELETE_REMINDERS, json!([])),
+        storage::execute(storage::DELETE_RULES, json!([])),
+        storage::execute(storage::DELETE_REMINDER_DOCS, json!([])),
+        storage::execute(storage::DELETE_RULE_DOCS, json!([])),
+        storage::execute(storage::DELETE_OCCURRENCE_DOCS, json!([])),
+    ];
+    for reminder in &snapshot.reminders {
+        let rule = snapshot.rule_for(&reminder.id);
+        commands.append(&mut Toodoo::add_commands(reminder, rule)?);
+    }
+    for occurrence in &snapshot.occurrences {
+        commands.push(storage::execute(
+            storage::UPSERT_OCCURRENCE_DOC,
+            json!([
+                occurrence.id,
+                occurrence.reminder_id,
+                record_text(occurrence)?,
+            ]),
+        ));
+    }
+    let quiet = &snapshot.quiet_hours;
+    commands.push(storage::execute(
+        storage::PUT_SETTING,
+        json!([
+            "quiet_hours",
+            quiet_json(
+                quiet.enabled,
+                i64::from(quiet.start_minutes),
+                i64::from(quiet.end_minutes),
+                quiet_alarm_name(quiet.alarm_behavior),
+                quiet_normal_name(quiet.normal_and_nag_behavior),
+            ),
+        ]),
+    ));
+    commands.push(storage::execute(
+        storage::PUT_SETTING,
+        json!(["preferences", preferences_text(&snapshot.preferences)]),
+    ));
+    Ok(commands)
 }
 
 fn item_row(row: &[Json], settings: &Settings, now: Millis, offset: i32) -> Result<Value, String> {
@@ -666,6 +879,7 @@ fn quiet_normal_name(behavior: QuietNormalAndNagBehavior) -> &'static str {
 struct Settings {
     schema_version: i64,
     quiet: QuietHours,
+    preferences: Preferences,
 }
 
 impl Settings {
@@ -673,6 +887,7 @@ impl Settings {
         let mut settings = Self {
             schema_version: 1,
             quiet: QuietHours::default(),
+            preferences: Preferences::default(),
         };
         for row in rows {
             let cells = row
@@ -686,6 +901,11 @@ impl Settings {
             match key.as_str() {
                 "schema_version" => settings.schema_version = value.parse().unwrap_or(1),
                 "quiet_hours" => settings.quiet = quiet_from_json(&value),
+                "preferences" => {
+                    if let Ok(preferences) = serde_json::from_str::<Preferences>(&value) {
+                        settings.preferences = preferences;
+                    }
+                }
                 _ => {}
             }
         }

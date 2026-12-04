@@ -61,6 +61,9 @@ shape History
 shape Reply
   ok: bool
   message: string
+// backupExport answers the whole backup as text; import answers a Reply.
+shape BackupFile
+  file: string
 shape TimeNow
   epochAtZero: number
   utcOffset: number
@@ -80,6 +83,11 @@ component TooDoo
   // A write lands in SQLite first; the refresh re-reads it, so the list never shows a row that failed.
   mutation wrote as shape Reply refreshes data
   mutation quietWrote as shape Reply refreshes data
+  // Backup: an export reads every table and answers the JSON an import takes back.
+  mutation exported as shape BackupFile refreshes data
+  mutation imported as shape Reply refreshes data
+  derive backupText = match exported { case some(file) => file.file, case none => "" }
+  derive restoreNote = match imported { case some(reply) => reply.message, case none => "" }
   // The last refusal, under the quick-add field until the next write succeeds.
   derive writeError = match wrote { case some(reply) => reply.ok ? "" : reply.message, case none => "" }
   state draft = Draft(title="", minutes=15, recurring=false)
@@ -88,6 +96,8 @@ component TooDoo
   // The quiet card reads the stored settings; the engine decides alert behaviour per alert.
   derive quiet = QuietView(enabled=data.settings.quietEnabled, active=false, label=`${data.settings.quietStartMinutes}–${data.settings.quietEndMinutes} min`)
   state banner = true
+  state importText = ""
+  state confirmRestore = false
 
   action changeTitle(value: string)
     draft = Draft(draft, title=value)
@@ -122,6 +132,23 @@ component TooDoo
     send wrote = act(id, "done")
   action deleteRow(id: string)
     send broughtBack = act(id, "delete")
+  // Backup v1: export copies the JSON, import replaces everything with it.
+  action exportBackup
+    send exported = backupExport(time.epochAtZero)
+  action copyBackup
+    copyText(backupText)
+  action changeImport(value: string)
+    importText = value
+    confirmRestore = false
+  action askRestore
+    if importText != ""
+      confirmRestore = true
+  action cancelRestore
+    confirmRestore = false
+  action restoreBackup
+    if importText != ""
+      send imported = backupImport(importText, time.epochAtZero)
+    confirmRestore = false
 
   view
     main testId="toodoo" display="flex" flex-direction="column" width="100%" height="100%" box-sizing="border-box" padding=16 gap=16 background-color="-exact-grouped-background" color="-exact-label" overflow-y="scroll"
@@ -192,3 +219,27 @@ component TooDoo
               text row.title font-size=15
               button press=restoreRow(row.id) testId=`restore-${i}` padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
                 text "Restore" font-size=13
+      column gap=8 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10 testId="backup-card"
+        text "Backup" font-size=13 color="-exact-secondary-label"
+        text "Copy the JSON somewhere safe. Restoring replaces every reminder with the file's contents." font-size=12 color="-exact-secondary-label"
+        row gap=8 align-items="center" flex-wrap="wrap"
+          button press=exportBackup testId="backup-export" padding=8 background-color="AccentColor" border-radius=8
+            text "Export" font-size=13 color="light-dark(#ffffff, #000000)"
+          button press=copyBackup disabled=(backupText == "") testId="backup-copy" padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+            text "Copy" font-size=13
+        if backupText != ""
+          textarea appearance="none" value=backupText readonly=true aria-label="Backup JSON to copy" testId="backup-text" height=110 width="100%" box-sizing="border-box" padding=10 font-size=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+        textarea appearance="none" value=importText input=changeImport placeholder="Paste a TooDoo backup here" aria-label="Paste a backup to restore" testId="backup-import" height=90 width="100%" box-sizing="border-box" padding=10 font-size=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+        row gap=8 align-items="center" flex-wrap="wrap"
+          button press=askRestore disabled=(importText == "") testId="backup-restore" padding=8 background-color="AccentColor" border-radius=8
+            text "Restore" font-size=13 color="light-dark(#ffffff, #000000)"
+          if restoreNote != ""
+            text restoreNote testId="backup-note" font-size=12 color="-exact-secondary-label"
+        if confirmRestore
+          column gap=8 padding=10 background-color="light-dark(#fff4e5, #3a2a12)" border-radius=8 testId="backup-confirm"
+            text "Replace every reminder with this backup?" font-size=13 font-weight=600
+            row gap=8
+              button press=restoreBackup testId="backup-confirm-restore" padding=8 background-color="AccentColor" border-radius=8
+                text "Replace" font-size=13 color="light-dark(#ffffff, #000000)"
+              button press=cancelRestore testId="backup-cancel" padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+                text "Cancel" font-size=13

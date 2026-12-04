@@ -322,3 +322,98 @@ fn deleted_reminders_move_to_history_and_come_back() {
     let empty = app.call("history", vec![Value::Number(1_000_000.0)]);
     assert!(items(&empty).is_empty(), "{empty:?}");
 }
+
+fn text_of(value: &Value) -> String {
+    fields(value)[0].as_str().unwrap().to_owned()
+}
+
+fn export_call(app: &mut App) -> String {
+    text_of(&app.call(
+        "backupExport",
+        vec![Value::Number(NOW as f64), Value::Number(480.0)],
+    ))
+}
+
+fn import_call(app: &mut App, json: &str) -> Value {
+    app.call(
+        "backupImport",
+        vec![Value::str(json), Value::Number(NOW as f64)],
+    )
+}
+
+const FLUTTER_BACKUP_V1: &str = include_str!("fixtures/flutter_backup_v1.json");
+
+#[test]
+fn an_export_imports_into_a_fresh_database_and_survives_a_restart() {
+    let first = Root::new();
+    {
+        let mut app = App::open(&first);
+        assert!(items(&app.boot()).is_empty());
+        assert!(accepted(&app.add("Water the plants in 20 minutes")));
+        assert!(accepted(&app.add("Pay the dentist in 30 minutes")));
+        let exported = export_call(&mut app);
+        assert!(
+            exported.contains("\"schemaVersion\": 1"),
+            "the export carries the schema version: {exported}"
+        );
+        assert!(
+            !exported.contains("apiKey"),
+            "an export never carries a key: {exported}"
+        );
+
+        let second = Root::new();
+        let mut other = App::open(&second);
+        assert!(items(&other.boot()).is_empty());
+        let imported = import_call(&mut other, &exported);
+        assert!(accepted(&imported), "{imported:?}");
+        assert_eq!(items(&other.boot()).len(), 2, "both rows import");
+
+        let relaunched = App::open(&second);
+        let mut relaunched = relaunched;
+        assert_eq!(items(&relaunched.boot()).len(), 2, "imports persist");
+    }
+}
+
+#[test]
+fn a_flutter_v1_file_imports_with_its_rule_occurrence_and_settings() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+
+    let imported = import_call(&mut app, FLUTTER_BACKUP_V1);
+    assert!(accepted(&imported), "{imported:?}");
+
+    let loaded = app.boot();
+    let rows = items(&loaded);
+    assert_eq!(rows.len(), 1, "{loaded:?}");
+    assert_eq!(item_title(&rows[0]), "Water the ferns");
+    assert_eq!(fields(&rows[0])[2].as_str(), Some("recurring"));
+
+    let quiet = settings(&loaded);
+    assert_eq!(quiet[1], Value::Bool(true), "quiet hours import");
+    assert_eq!(quiet[2], Value::Number(1380.0));
+
+    let relaunched = App::open(&root);
+    let mut relaunched = relaunched;
+    let loaded = relaunched.boot();
+    assert_eq!(item_title(&items(&loaded)[0]), "Water the ferns");
+    assert_eq!(settings(&loaded)[2], Value::Number(1380.0));
+}
+
+#[test]
+fn a_malformed_import_is_refused_and_leaves_the_database_untouched() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    assert!(accepted(&app.add("Water the plants in 20 minutes")));
+
+    let refused = import_call(&mut app, "{ not json at all");
+    assert!(!accepted(&refused), "{refused:?}");
+    assert_eq!(items(&app.boot()).len(), 1, "the old row stays");
+
+    let mut wrong_version = serde_json::from_str::<serde_json::Value>(FLUTTER_BACKUP_V1).unwrap();
+    wrong_version["schemaVersion"] = serde_json::json!(2);
+    let refused = import_call(&mut app, &wrong_version.to_string());
+    assert!(!accepted(&refused), "{refused:?}");
+    assert_eq!(items(&app.boot()).len(), 1, "the old row stays");
+}

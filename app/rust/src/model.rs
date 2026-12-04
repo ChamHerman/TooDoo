@@ -100,7 +100,7 @@ pub fn mask_contains(mask: u32, weekday: u32) -> bool {
     mask & weekday_bit(weekday) != 0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Reminder {
     pub id: String,
     pub title: String,
@@ -249,7 +249,7 @@ impl Reminder {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleRule {
     pub reminder_id: String,
     pub interval_value: u32,
@@ -290,7 +290,7 @@ impl ScheduleRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Occurrence {
     pub id: String,
     pub reminder_id: String,
@@ -316,7 +316,7 @@ pub enum QuietNormalAndNagBehavior {
     Skip,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuietHours {
     pub enabled: bool,
     pub start_minutes: u32,
@@ -337,7 +337,7 @@ impl Default for QuietHours {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preferences {
     pub palette: RetroPalette,
     pub default_alert_mode: AlertMode,

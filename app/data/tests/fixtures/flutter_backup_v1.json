@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "exportedAt": 1767225600000,
+  "reminders": [
+    {
+      "id": "rem-flutter-1",
+      "title": "Water the ferns",
+      "notes": "The big one in the hallway",
+      "kind": "recurring",
+      "state": "scheduled",
+      "alert_mode": "normal",
+      "sticky": 0,
+      "scheduled_at": 1767315600000,
+      "next_occurrence_at": 1770000000000,
+      "snoozed_until": null,
+      "timezone_anchor": "wall_clock",
+      "utc_offset_minutes": 480,
+      "missed_count": 0,
+      "follow_up_nag_minutes": 15,
+      "follow_up_nag_max_count": 4,
+      "nags_sent_count": 0,
+      "next_nag_at": null,
+      "alarm_ringing": 0,
+      "deleted_at": null,
+      "pre_delete_state": null,
+      "created_at": 1767225600000,
+      "updated_at": 1767400000000
+    }
+  ],
+  "scheduleRules": [
+    {
+      "reminder_id": "rem-flutter-1",
+      "interval_value": 1,
+      "interval_unit": "weeks",
+      "anchor_mode": "fixed_clock",
+      "active_hours_start": 540,
+      "active_hours_end": 1140,
+      "weekdays_mask": 20,
+      "end_at": null,
+      "max_occurrences": null,
+      "issued_occurrences": 3
+    }
+  ],
+  "occurrences": [
+    {
+      "id": "occ-flutter-1",
+      "reminder_id": "rem-flutter-1",
+      "scheduled_for": 1770000000000,
+      "fired_at": 1770000060000,
+      "resolved_at": 1770000120000,
+      "resolution": "completed",
+      "missed_count": 0
+    }
+  ],
+  "quietHours": {
+    "enabled": true,
+    "startMinutes": 1380,
+    "endMinutes": 450,
+    "alarmBehavior": "downgrade_to_silent",
+    "normalAndNagBehavior": "post_silently_and_pause_nags"
+  },
+  "preferences": {
+    "palette": "muted_amber",
+    "defaultAlertMode": "normal",
+    "defaultStickyForNormal": false,
+    "defaultStickyForAlarm": true,
+    "defaultFollowUpNagMaxCount": 10,
+    "selectedChime": "classic_beep",
+    "vibrationOnly": false,
+    "maskLockScreen": false
+  }
+}

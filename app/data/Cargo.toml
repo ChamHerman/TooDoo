@@ -10,6 +10,7 @@ description = "TooDoo's portable SQLite data module"
 exact-data.workspace = true
 exact-plan.workspace = true
 exact-runner.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 toodoo-core = { path = "../rust" }
 
