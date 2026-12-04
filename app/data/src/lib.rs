@@ -1285,7 +1285,6 @@ fn health_view(settings: &Settings) -> Value {
             Value::str(""),
             Value::str(""),
             Value::str(""),
-            Value::str(""),
             Value::str(&settings.health_dismissed.join(",")),
         ]);
     };

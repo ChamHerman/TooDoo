@@ -603,6 +603,7 @@ fn without_reported_facts_the_banner_stays_hidden() {
     let mut app = App::open(&root);
     assert!(items(&app.boot()).is_empty());
     let health = health_of(&mut app);
+    assert_eq!(health.len(), 6, "the view must match the six HealthView fields");
     assert_eq!(health[0], Value::Bool(false), "{health:?}");
     assert_eq!(health[1], Value::str(""));
 }
