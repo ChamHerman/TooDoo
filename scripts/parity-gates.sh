@@ -54,21 +54,35 @@ gate0() {
     pass "gate 0 toolchain (pin ${pin:0:8}, flutter-phase1 ${tag:0:7})"
 }
 
+suite_total() {
+    printf '%s' "$1" | awk '/^test result:/ { for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+$/ && $(i + 1) == "passed;") sum += $i } END { print sum + 0 }'
+}
+
 gate1() {
-    local out
+    local out total
     out="$(cd app && cargo test -p toodoo-core --lib 2>&1)"
-    if printf '%s' "$out" | grep -q "^test result: ok\."; then
-        pass "gate 1 core ($(printf '%s' "$out" | grep -o '[0-9]* passed' | head -1))"
-    else
-        fail "gate 1 core" "$(printf '%s' "$out" | grep -E '^error|panicked at' | head -1)"
+    if printf '%s' "$out" | grep -qE "^error|FAILED|panicked at"; then
+        fail "gate 1 core" "$(printf '%s' "$out" | grep -E '^error|panicked at|FAILED' | head -1)"
+        return
     fi
+    total="$(suite_total "$out")"
+    if [ "$total" -lt 1 ]; then
+        fail "gate 1 core" "the suite ran no tests"
+        return
+    fi
+    pass "gate 1 core ($total passed)"
 }
 
 gate2() {
-    local out contract
+    local out contract total
     out="$(cd app && cargo test -p toodoo-data 2>&1)"
-    if ! printf '%s' "$out" | grep -q "^test result: ok\. [1-9]"; then
-        fail "gate 2 data" "$(printf '%s' "$out" | grep -E '^error|panicked at' | head -1)"
+    if printf '%s' "$out" | grep -qE "^error|FAILED|panicked at"; then
+        fail "gate 2 data" "$(printf '%s' "$out" | grep -E '^error|panicked at|FAILED' | head -1)"
+        return
+    fi
+    total="$(suite_total "$out")"
+    if [ "$total" -lt 1 ]; then
+        fail "gate 2 data" "the suite ran no tests"
         return
     fi
     contract="$(cd app && ../.exact-toolchain/exact/target/debug/contract.exe build app.contract --json --errors-only 2>&1)"
@@ -76,8 +90,6 @@ gate2() {
         fail "gate 2 data" "the Contract build reported $contract"
         return
     fi
-    local total
-    total="$(printf '%s' "$out" | awk '/^test result: ok\./ { for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+$/ && $(i + 1) == "passed;") sum += $i } END { print sum + 0 }')"
     pass "gate 2 data ($total passed and a clean Contract build)"
 }
 
