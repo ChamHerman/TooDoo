@@ -6,6 +6,7 @@
 
 pub mod backup;
 pub mod model;
+pub mod quick;
 pub mod quiet;
 pub mod schedule;
 pub mod time;
