@@ -256,9 +256,9 @@ impl Toodoo {
                     rule.interval_value,
                     interval_name(rule.interval_unit),
                     reminder.scheduled_at,
-                    127,
-                    0,
-                    1440,
+                    active_days_mask(rule),
+                    rule.active_hours_start.unwrap_or(0),
+                    rule.active_hours_end.unwrap_or(1440),
                 ]),
             ));
             commands.push(storage::execute(
@@ -386,6 +386,18 @@ impl Toodoo {
         }
         let rules = record_list::<ScheduleRule>(&rules)?;
         let occurrences = record_list::<Occurrence>(&occurrences)?;
+        // Orphan records (a purged row's rule) would make the file refuse to
+        // decode, so an export carries only documents its reminders own.
+        let exported: std::collections::HashSet<&str> =
+            records.iter().map(|reminder| reminder.id.as_str()).collect();
+        let rules = rules
+            .into_iter()
+            .filter(|rule| exported.contains(rule.reminder_id.as_str()))
+            .collect();
+        let occurrences = occurrences
+            .into_iter()
+            .filter(|occurrence| exported.contains(occurrence.reminder_id.as_str()))
+            .collect();
         let snapshot = BackupSnapshot {
             exported_at: now,
             reminders: records,
@@ -519,11 +531,16 @@ impl DataSource for Toodoo {
             "history" => {
                 store.observe_external_read();
                 let now = self.instant(args, 0);
+                // Purged rows take their records with them; the read stays one
+                // round trip because only "sqlite" accepts a query beside writes.
                 Ok(storage::read(vec![
                     storage::execute(
                         storage::PURGE_TRASH,
                         json!([now.saturating_sub(TRASH_WINDOW_MS)]),
                     ),
+                    storage::execute(storage::DELETE_ORPHAN_REMINDER_DOCS, json!([])),
+                    storage::execute(storage::DELETE_ORPHAN_RULE_DOCS, json!([])),
+                    storage::execute(storage::DELETE_ORPHAN_OCCURRENCE_DOCS, json!([])),
                     storage::query(storage::SELECT_HISTORY, json!([])),
                 ]))
             }
@@ -713,8 +730,50 @@ fn import_commands(snapshot: &BackupSnapshot) -> Result<Vec<Json>, String> {
         storage::execute(storage::DELETE_OCCURRENCE_DOCS, json!([])),
     ];
     for reminder in &snapshot.reminders {
-        let rule = snapshot.rule_for(&reminder.id);
-        commands.append(&mut Toodoo::add_commands(reminder, rule)?);
+        let due = reminder.due_at().unwrap_or(reminder.scheduled_at);
+        let rule_id = snapshot
+            .rule_for(&reminder.id)
+            .map(|_| format!("{}-rule", reminder.id));
+        let deleted = reminder.deleted_at.map(Json::from).unwrap_or(Json::Null);
+        commands.push(storage::execute(
+            storage::INSERT_REMINDER_IMPORT,
+            json!([
+                reminder.id,
+                reminder.title,
+                kind_name(reminder.kind),
+                state_name(reminder.state),
+                due,
+                reminder.created_at,
+                alert_name(reminder.alert_mode),
+                i64::from(reminder.sticky),
+                rule_id,
+                deleted,
+            ]),
+        ));
+        commands.push(storage::execute(
+            storage::UPSERT_REMINDER_DOC,
+            json!([reminder.id, record_text(reminder)?]),
+        ));
+        if let Some(rule) = snapshot.rule_for(&reminder.id) {
+            let id = format!("{}-rule", reminder.id);
+            commands.push(storage::execute(
+                storage::INSERT_RULE,
+                json!([
+                    id,
+                    "recurring",
+                    rule.interval_value,
+                    interval_name(rule.interval_unit),
+                    reminder.scheduled_at,
+                    active_days_mask(rule),
+                    rule.active_hours_start.unwrap_or(0),
+                    rule.active_hours_end.unwrap_or(1440),
+                ]),
+            ));
+            commands.push(storage::execute(
+                storage::UPSERT_RULE_DOC,
+                json!([id, record_text(rule)?]),
+            ));
+        }
     }
     for occurrence in &snapshot.occurrences {
         commands.push(storage::execute(
@@ -745,6 +804,11 @@ fn import_commands(snapshot: &BackupSnapshot) -> Result<Vec<Json>, String> {
         json!(["preferences", preferences_text(&snapshot.preferences)]),
     ));
     Ok(commands)
+}
+
+/// The seven weekday bits the narrow rule column keeps, from a rule's mask.
+fn active_days_mask(rule: &ScheduleRule) -> i64 {
+    i64::from(rule.weekdays_mask.unwrap_or(127) & 127)
 }
 
 fn item_row(row: &[Json], settings: &Settings, now: Millis, offset: i32) -> Result<Value, String> {

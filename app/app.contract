@@ -85,7 +85,7 @@ component TooDoo
   mutation quietWrote as shape Reply refreshes data
   // Backup: an export reads every table and answers the JSON an import takes back.
   mutation exported as shape BackupFile refreshes data
-  mutation imported as shape Reply refreshes data
+  mutation imported as shape Reply refreshes data, history
   derive backupText = match exported { case some(file) => file.file, case none => "" }
   derive restoreNote = match imported { case some(reply) => reply.message, case none => "" }
   // The last refusal, under the quick-add field until the next write succeeds.

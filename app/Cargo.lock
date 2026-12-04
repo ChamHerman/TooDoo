@@ -1498,6 +1498,7 @@ dependencies = [
  "exact-plan",
  "exact-runner",
  "ibex2-sqlite",
+ "serde",
  "serde_json",
  "toodoo-core",
 ]

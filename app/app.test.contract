@@ -50,3 +50,23 @@ test "a done reminder leaves the live list"
   clock data
   clock settle
   expect state data.items.length == 0
+
+test "an export fills the copy area with backup JSON"
+  clock data
+  clock settle
+  expect disabled "backup-copy"
+  type "quick-line" "Water the plants in 20 minutes"
+  tap "quick-add"
+  clock data
+  clock settle
+  tap "backup-export"
+  clock data
+  clock settle
+  expect enabled "backup-copy"
+  expect state data.items.length == 1
+
+test "restore waits for pasted text and a confirmation"
+  clock data
+  clock settle
+  expect disabled "backup-restore"
+  expect tree missing "backup-confirm"

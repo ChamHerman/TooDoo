@@ -32,6 +32,9 @@ pub(crate) const SET_QUIET: &str = "UPDATE settings SET value = ? WHERE key = 'q
 
 pub(crate) const INSERT_REMINDER: &str = "INSERT INTO reminders(id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)";
 
+/// An import keeps the row's own trash state instead of resetting it.
+pub(crate) const INSERT_REMINDER_IMPORT: &str = "INSERT INTO reminders(id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
 pub(crate) const INSERT_RULE: &str = "INSERT INTO rules(id, kind, interval_value, interval_unit, anchor_millis, active_days, start_minute, end_minute) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
 
 pub(crate) const UPDATE_REMINDER: &str =
@@ -77,6 +80,12 @@ pub(crate) const DELETE_RULES: &str = "DELETE FROM rules";
 pub(crate) const DELETE_REMINDER_DOCS: &str = "DELETE FROM reminder_docs";
 pub(crate) const DELETE_RULE_DOCS: &str = "DELETE FROM rule_docs";
 pub(crate) const DELETE_OCCURRENCE_DOCS: &str = "DELETE FROM occurrence_docs";
+pub(crate) const DELETE_ORPHAN_REMINDER_DOCS: &str =
+    "DELETE FROM reminder_docs WHERE id NOT IN (SELECT id FROM reminders)";
+pub(crate) const DELETE_ORPHAN_RULE_DOCS: &str =
+    "DELETE FROM rule_docs WHERE id NOT IN (SELECT id FROM reminders)";
+pub(crate) const DELETE_ORPHAN_OCCURRENCE_DOCS: &str =
+    "DELETE FROM occurrence_docs WHERE reminder_id NOT IN (SELECT id FROM reminders)";
 
 pub(crate) fn query(statement: &str, params: Json) -> Json {
     json!({"kind": "query", "sql": statement, "params": params})

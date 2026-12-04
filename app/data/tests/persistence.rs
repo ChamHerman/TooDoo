@@ -417,3 +417,82 @@ fn a_malformed_import_is_refused_and_leaves_the_database_untouched() {
     assert!(!accepted(&refused), "{refused:?}");
     assert_eq!(items(&app.boot()).len(), 1, "the old row stays");
 }
+
+#[test]
+fn a_flutter_import_keeps_its_rule_and_occurrence() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    let seeded = import_call(&mut app, FLUTTER_BACKUP_V1);
+    assert!(accepted(&seeded), "{seeded:?}");
+
+    let exported = export_call(&mut app);
+    let parsed: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let rules = parsed["scheduleRules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1, "the rule imports: {exported}");
+    assert_eq!(rules[0]["reminder_id"], "rem-flutter-1");
+    assert_eq!(rules[0]["weekdays_mask"], 20);
+    assert_eq!(rules[0]["issued_occurrences"], 3);
+    let occurrences = parsed["occurrences"].as_array().unwrap();
+    assert_eq!(occurrences.len(), 1, "the occurrence imports: {exported}");
+    assert_eq!(occurrences[0]["id"], "occ-flutter-1");
+    assert_eq!(occurrences[0]["resolution"], "completed");
+}
+
+#[test]
+fn an_imported_trash_row_keeps_its_deleted_at() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    let seeded = import_call(&mut app, FLUTTER_BACKUP_V1);
+    assert!(accepted(&seeded), "{seeded:?}");
+    let id = item_id(&items(&app.boot())[0]);
+    assert!(accepted(&app.act(&id, "delete")));
+
+    let exported = export_call(&mut app);
+    let second = Root::new();
+    let mut other = App::open(&second);
+    assert!(items(&other.boot()).is_empty());
+    assert!(accepted(&import_call(&mut other, &exported)));
+    let loaded = other.boot();
+    assert!(items(&loaded).is_empty(), "a trashed row stays out of the list");
+    let trashed = other.call("history", vec![Value::Number(NOW as f64)]);
+    assert_eq!(item_title(&items(&trashed)[0]), "Water the ferns");
+}
+
+#[test]
+fn purged_rows_take_their_rule_and_occurrence_and_the_export_still_decodes() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    let seeded = import_call(&mut app, FLUTTER_BACKUP_V1);
+    assert!(accepted(&seeded), "{seeded:?}");
+    let id = item_id(&items(&app.boot())[0]);
+    assert!(accepted(&app.act(&id, "delete")));
+
+    let later = NOW + 8 * 24 * 60 * 60 * 1000;
+    let history = app.call("history", vec![Value::Number(later as f64)]);
+    assert!(items(&history).is_empty(), "$history");
+
+    let exported = export_call(&mut app);
+    let second = Root::new();
+    let mut other = App::open(&second);
+    assert!(items(&other.boot()).is_empty());
+    let imported = import_call(&mut other, &exported);
+    assert!(accepted(&imported), "an export never carries orphans: {imported:?}");
+}
+
+#[test]
+fn a_backup_with_two_rows_of_one_id_is_refused() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    assert!(accepted(&app.add("Water the plants in 20 minutes")));
+
+    let mut doubled = serde_json::from_str::<serde_json::Value>(FLUTTER_BACKUP_V1).unwrap();
+    let first = doubled["reminders"][0].clone();
+    doubled["reminders"].as_array_mut().unwrap().push(first);
+    let refused = import_call(&mut app, &doubled.to_string());
+    assert!(!accepted(&refused), "duplicate ids are refused: {refused:?}");
+    assert_eq!(items(&app.boot()).len(), 1, "the old row stays");
+}

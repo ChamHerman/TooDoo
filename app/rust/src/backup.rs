@@ -251,7 +251,21 @@ pub fn decode(raw_json: &str) -> Result<BackupSnapshot, BackupError> {
         rule.validate().map_err(|_| BackupError::InvalidField("scheduleRules".into()))?;
     }
     let ids: std::collections::BTreeSet<&str> = reminders.iter().map(|r| r.id.as_str()).collect();
+    if ids.len() != reminders.len() {
+        return Err(BackupError::InvalidField("reminders.id (duplicate)".into()));
+    }
+    for reminder in &reminders {
+        if !Reminder::title_is_valid(&reminder.title) {
+            return Err(BackupError::InvalidField("reminders.title".into()));
+        }
+    }
+    let mut ruled = std::collections::BTreeSet::new();
     for rule in &rules {
+        if !ruled.insert(rule.reminder_id.as_str()) {
+            return Err(BackupError::InvalidField(
+                "scheduleRules (two rules for one reminder)".into(),
+            ));
+        }
         if !ids.contains(rule.reminder_id.as_str()) {
             return Err(BackupError::UnknownReminder(rule.reminder_id.clone()));
         }
@@ -261,6 +275,14 @@ pub fn decode(raw_json: &str) -> Result<BackupSnapshot, BackupError> {
         .into_iter()
         .map(|occurrence| occurrence_from(occurrence, &ids))
         .collect::<Result<_, _>>()?;
+    let mut occurrence_ids = std::collections::BTreeSet::new();
+    for occurrence in &occurrences {
+        if !occurrence_ids.insert(occurrence.id.as_str()) {
+            return Err(BackupError::InvalidField(
+                "occurrences.id (duplicate)".into(),
+            ));
+        }
+    }
     let quiet_hours = QuietHours {
         enabled: raw.quiet_hours.enabled,
         start_minutes: raw.quiet_hours.start_minutes,
