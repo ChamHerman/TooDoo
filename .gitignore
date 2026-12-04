@@ -48,3 +48,6 @@ app.*.map.json
 # Exact toolchain checkout (pinned in exact-toolchain.json) and its build output
 /.exact-toolchain/
 /.exact/
+
+# Scratch: issue bodies pulled for the current task
+/.tickets/
