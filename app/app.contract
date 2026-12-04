@@ -3,6 +3,7 @@
 // and the actions the engine's results are rendered through.
 routes nav
   home "/"
+  history "/history"
 
 // A reminder as the list shows it: the engine's label, never a raw timestamp.
 shape Row
@@ -53,6 +54,9 @@ shape SettingsView
 shape Snapshot
   items: ItemRow[]
   settings: SettingsView
+// history answers the trashed and archived rows alone.
+shape History
+  items: ItemRow[]
 // add and act answer a flag and the message to show when it is false.
 shape Reply
   ok: bool
@@ -68,6 +72,10 @@ component TooDoo
   // The engine is the app's Rust data module; every list row is its answer, never local state.
   resource time = exactTime() as shape TimeNow
   resource data = boot() with time.epochAtZero as shape Snapshot
+  // Trash and archived rows: a delete is undone from here, within the seven-day window.
+  resource history = history() with time.epochAtZero as shape History
+  derive trashed = history.items
+  mutation broughtBack as shape Reply refreshes history
   derive rows = data.items.map((item) => Row(id=item.id, title=item.title, due=item.dueLabel, quiet=item.quiet))
   // A write lands in SQLite first; the refresh re-reads it, so the list never shows a row that failed.
   mutation wrote as shape Reply refreshes data
@@ -108,6 +116,12 @@ component TooDoo
     banner = false
   action toggleQuiet
     send quietWrote = setQuiet(not data.settings.quietEnabled, data.settings.quietStartMinutes, data.settings.quietEndMinutes, data.settings.alarmBehavior, data.settings.normalBehavior)
+  action restoreRow(id: string)
+    send broughtBack = act(id, "restore")
+  action doneRow(id: string)
+    send wrote = act(id, "done")
+  action deleteRow(id: string)
+    send broughtBack = act(id, "delete")
 
   view
     main testId="toodoo" display="flex" flex-direction="column" width="100%" height="100%" box-sizing="border-box" padding=16 gap=16 background-color="-exact-grouped-background" color="-exact-label" overflow-y="scroll"
@@ -156,10 +170,25 @@ component TooDoo
         if rows.length == 0
           text "Nothing scheduled yet." testId="empty-list" font-size=13 color="-exact-secondary-label"
         else
-          for row in rows key=row.id
-            row justify-content="space-between" align-items="center" gap=12 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10
+          for row, i in rows key=row.id
+            row justify-content="space-between" align-items="center" gap=12 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10 testId=`row-${i}`
               column gap=2
-                text row.title font-size=15
+                text row.title testId=`row-${i}-title` font-size=15
                 text row.due font-size=12 color="-exact-secondary-label"
-              if row.quiet
-                text "Silent" font-size=12 color="-exact-secondary-label"
+              row gap=8
+                if row.quiet
+                  text "Silent" font-size=12 color="-exact-secondary-label"
+                button press=doneRow(row.id) testId=`row-done-${i}` padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8 aria-label="Done"
+                  text "Done" font-size=13
+                button press=deleteRow(row.id) testId=`row-delete-${i}` padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8 aria-label="Delete"
+                  text "Delete" font-size=13
+      column gap=8 testId="history-card"
+        text "History" font-size=13 color="-exact-secondary-label"
+        if trashed.length == 0
+          text "Nothing in the bin." testId="history-empty" font-size=12 color="-exact-secondary-label"
+        else
+          for row, i in trashed key=row.id
+            row justify-content="space-between" align-items="center" gap=12 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10
+              text row.title font-size=15
+              button press=restoreRow(row.id) testId=`restore-${i}` padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+                text "Restore" font-size=13

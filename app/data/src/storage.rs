@@ -22,6 +22,12 @@ pub(crate) const SELECT_LIVE_REMINDERS: &str = "SELECT id, title, kind, state, d
 
 pub(crate) const SELECT_SETTINGS: &str = "SELECT key, value FROM settings ORDER BY key";
 
+/// Trashed and archived rows, newest first: the History screen's whole list.
+pub(crate) const SELECT_HISTORY: &str = "SELECT id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at FROM reminders WHERE deleted_at IS NOT NULL OR state IN ('archived', 'deleted') ORDER BY COALESCE(deleted_at, due_millis) DESC, id";
+
+/// Trash is a seven-day window; older rows leave on the next History read.
+pub(crate) const PURGE_TRASH: &str = "DELETE FROM reminders WHERE deleted_at IS NOT NULL AND deleted_at < ?";
+
 pub(crate) const SET_QUIET: &str = "UPDATE settings SET value = ? WHERE key = 'quiet_hours'";
 
 pub(crate) const SELECT_REMINDER: &str = "SELECT id, title, kind, state, due_millis, created_millis, alert_mode, sticky, rule_id, deleted_at FROM reminders WHERE id = ?";

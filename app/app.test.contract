@@ -20,3 +20,33 @@ test "quiet hours toggle persists in the settings record"
   clock data
   clock settle
   expect state data.settings.quietEnabled == true
+
+test "a deleted reminder shows in history and comes back on restore"
+  clock data
+  clock settle
+  type "quick-line" "Book the dentist in 30 minutes"
+  tap "quick-add"
+  clock data
+  clock settle
+  expect state data.items.0 .title == "Book the dentist in 30 minutes"
+  tap "row-delete-0"
+  clock data
+  clock settle
+  expect state data.items.length == 0
+  expect state history.items.0 .title == "Book the dentist in 30 minutes"
+  tap "restore-0"
+  clock data
+  clock settle
+  expect state data.items.length == 1
+
+test "a done reminder leaves the live list"
+  clock data
+  clock settle
+  type "quick-line" "Stretch in 5 minutes"
+  tap "quick-add"
+  clock data
+  clock settle
+  tap "row-done-0"
+  clock data
+  clock settle
+  expect state data.items.length == 0

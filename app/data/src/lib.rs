@@ -50,6 +50,9 @@ pub const GRANTS: &str = "sqlite.open app:/data/toodoo.db";
 const MINUTE_MS: Millis = 60_000;
 const SNOOZE_MS: Millis = 10 * MINUTE_MS;
 
+/// Trash keeps rows for a week; the History read purges anything older.
+const TRASH_WINDOW_MS: Millis = 7 * 24 * 60 * MINUTE_MS;
+
 /// Seeded into `settings` on every boot; `INSERT OR IGNORE` keeps the first
 /// value, so later boots never overwrite a person's quiet hours.
 const DEFAULT_QUIET_HOURS: &str = r#"{"enabled":false,"start_minutes":1380,"end_minutes":450,"alarm_behavior":"downgrade_to_silent","normal_and_nag_behavior":"post_silently_and_pause_nags"}"#;
@@ -250,6 +253,19 @@ impl Toodoo {
         ]))
     }
 
+    /// History answers `record([items])` alone: a trashed row's label is its
+    /// deletion time, and the list is the same item shape the home screen shows.
+    fn history_view(&self, rows: &[Json], settings: &Settings, now: Millis) -> Result<Value, String> {
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let cells = row
+                .as_array()
+                .ok_or_else(|| "A reminder row is not a cell list.".to_string())?;
+            items.push(item_row(cells, settings, now, self.utc_offset_minutes)?);
+        }
+        Ok(Value::record(vec![Value::list(items)]))
+    }
+
     fn parse_act(&mut self, args: &[Value], outcome: Outcome) -> Result<Answer, DataError> {
         let id = args.first().and_then(Value::as_str).unwrap_or_default();
         let verb = args.get(1).and_then(Value::as_str).and_then(Verb::parse);
@@ -380,6 +396,17 @@ impl DataSource for Toodoo {
                     json!([id]),
                 )]))
             }
+            "history" => {
+                store.observe_external_read();
+                let now = self.instant(args, 0);
+                Ok(storage::read(vec![
+                    storage::execute(
+                        storage::PURGE_TRASH,
+                        json!([now.saturating_sub(TRASH_WINDOW_MS)]),
+                    ),
+                    storage::query(storage::SELECT_HISTORY, json!([])),
+                ]))
+            }
             _ => Err(DataError::UnknownSource(source.into())),
         }
     }
@@ -419,6 +446,19 @@ impl DataSource for Toodoo {
                 Err(message) => answer_flag(false, &message),
             })),
             "act" => self.parse_act(args, outcome),
+            "history" => {
+                let reply = storage::response(outcome).map_err(DataError::Unavailable)?;
+                let now = self.instant(args, 0);
+                let rows = storage::result_rows(&reply, 0).map_err(DataError::Unavailable)?;
+                let settings = Settings {
+                    schema_version: 1,
+                    quiet: QuietHours::default(),
+                };
+                Ok(Answer::Now(
+                    self.history_view(rows, &settings, now)
+                        .map_err(DataError::Unavailable)?,
+                ))
+            }
             "setQuiet" => Ok(Answer::Now(match storage::response(outcome) {
                 Ok(_) => answer_flag(true, ""),
                 Err(message) => answer_flag(false, &message),

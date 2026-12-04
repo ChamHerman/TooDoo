@@ -296,3 +296,29 @@ fn quiet_hours_toggle_survives_a_restart() {
     assert_eq!(quiet[2], Value::Number(1320.0));
     assert_eq!(quiet[3], Value::Number(390.0));
 }
+
+#[test]
+fn deleted_reminders_move_to_history_and_come_back() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    app.boot();
+
+    let added = app.add("Book the dentist in 30 minutes");
+    assert!(accepted(&added), "{added:?}");
+    let loaded = app.boot();
+    let id = item_id(&items(&loaded)[0]);
+
+    let deleted = app.act(&id, "delete");
+    assert!(accepted(&deleted), "{deleted:?}");
+    assert!(items(&app.boot()).is_empty(), "a deleted row leaves the live list");
+
+    let history = app.call("history", vec![Value::Number(1_000_000.0)]);
+    assert_eq!(items(&history).len(), 1, "{history:?}");
+    assert_eq!(item_id(&items(&history)[0]), id);
+
+    let restored = app.act(&id, "restore");
+    assert!(accepted(&restored), "{restored:?}");
+    assert_eq!(items(&app.boot()).len(), 1, "restore brings the row back");
+    let empty = app.call("history", vec![Value::Number(1_000_000.0)]);
+    assert!(items(&empty).is_empty(), "{empty:?}");
+}
