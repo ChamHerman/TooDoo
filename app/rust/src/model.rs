@@ -441,7 +441,7 @@ mod tests {
     fn one_shot_validates_its_title() {
         assert!(Reminder::new_one_shot("a", "  ", NOW, 0, NOW).is_err());
         assert!(Reminder::new_one_shot("a", "Pay rent", NOW, 0, NOW).is_ok());
-        assert!(Reminder::new_one_shot("a", &"x".repeat(201), NOW, 0, NOW).is_err());
+        assert!(Reminder::new_one_shot("a", "x".repeat(201), NOW, 0, NOW).is_err());
     }
 
     #[test]

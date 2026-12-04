@@ -70,21 +70,12 @@ fn clamp_to_window(mut at: Millis, rule: &ScheduleRule, offset_minutes: i32) -> 
         }
         if let (Some(start), Some(end)) = (start, end) {
             if !inside_active_hours(minute, rule) {
-                let target = if start < end {
-                    // Same-day window: before it opens today, or after it closes.
-                    if minute < start {
-                        start
-                    } else {
-                        start
-                    }
-                } else if minute >= start {
-                    // Overnight window that has already opened: stay in it.
-                    start
-                } else {
-                    start
-                };
-                let next_day = if start < end && minute >= end { 1 } else { 0 };
-                at = time::instant_of(day + next_day, target, offset_minutes);
+                // Outside the window: jump to when it next opens. A same-day
+                // window that has already closed reopens tomorrow; an
+                // overnight window that has not opened yet opens later today.
+                let reopen_tomorrow = start < end && minute >= end;
+                let open_day = if reopen_tomorrow { day + 1 } else { day };
+                at = time::instant_of(open_day, start, offset_minutes);
                 continue;
             }
         }
@@ -121,9 +112,7 @@ pub fn next_after(reminder: &Reminder, rule: &ScheduleRule, after: Millis) -> Op
         if rule.end_at.is_some_and(|end| candidate > end) {
             return None;
         }
-        let Some(clamped) = clamp_to_window(candidate, rule, offset) else {
-            return None;
-        };
+        let clamped = clamp_to_window(candidate, rule, offset)?;
         if clamped > after {
             return Some(clamped);
         }
