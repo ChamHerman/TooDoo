@@ -8,6 +8,7 @@ pub mod backup;
 pub mod byok;
 pub mod health;
 pub mod model;
+pub mod probe;
 pub mod quick;
 pub mod quiet;
 pub mod schedule;

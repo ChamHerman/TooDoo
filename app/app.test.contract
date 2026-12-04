@@ -86,3 +86,14 @@ test "the health banner stays hidden without reported facts"
   clock data
   clock settle
   expect tree missing "health-banner"
+
+test "the handoff check writes a proof row and reads it back"
+  clock data
+  clock settle
+  expect text "probe-note" == "No handoff yet."
+  tap "probe-run"
+  clock data
+  clock settle
+  expect state probeCheck.ok == true
+  expect state probeCheck.title == "water the ferns"
+  expect state probeCheck.generation == 1

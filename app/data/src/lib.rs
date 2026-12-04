@@ -38,6 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use toodoo_core::backup::{self, BackupSnapshot};
 use toodoo_core::byok;
 use toodoo_core::health::{self, AlarmHealth, Severity};
+use toodoo_core::probe;
 use toodoo_core::model::{
     ByokConfig, ByokPreset,
     AlertMode, AnchorMode, IntervalUnit, Occurrence, Preferences, QuietAlarmBehavior, QuietHours,
@@ -160,6 +161,7 @@ impl Toodoo {
             storage::execute(storage::CREATE_REMINDER_DOCS, json!([])),
             storage::execute(storage::CREATE_RULE_DOCS, json!([])),
             storage::execute(storage::CREATE_OCCURRENCE_DOCS, json!([])),
+            storage::execute(probe::PROOF_TABLE_SQL, json!([])),
             storage::execute(storage::SEED_SETTINGS, json!([DEFAULT_QUIET_HOURS])),
             storage::execute(
                 storage::SEED_PREFERENCES,
@@ -588,6 +590,34 @@ impl DataSource for Toodoo {
                 self.export_answer(now)
             }
             "backupImport" => self.begin_import(args, store),
+            "probe" => {
+                let now = self.instant(args, 0);
+                let line = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                let generation = args
+                    .get(2)
+                    .and_then(Value::as_number)
+                    .unwrap_or(0.0)
+                    .max(0.0) as u64;
+                match probe::from_line(now, line, self.utc_offset_minutes, generation) {
+                    Ok(proof) => {
+                        store.observe_external_read();
+                        Ok(storage::read(vec![
+                            storage::execute(
+                                probe::PROOF_INSERT_SQL,
+                                json!([
+                                    proof.id,
+                                    proof.title,
+                                    proof.created_at,
+                                    proof.trigger_at,
+                                    proof.generation as f64,
+                                ]),
+                            ),
+                            storage::query(probe::PROOF_LAST_SQL, json!([])),
+                        ]))
+                    }
+                    Err(error) => Ok(Answer::Now(probe_refusal(&error.to_string()))),
+                }
+            }
             "add" => {
                 let text = args.first().and_then(Value::as_str).unwrap_or_default();
                 let now = self.instant(args, 1);
@@ -622,6 +652,10 @@ impl DataSource for Toodoo {
                     json!([id]),
                 )]))
             }
+            "probeLast" => Ok(storage::read(vec![storage::query(
+                probe::PROOF_LAST_SQL,
+                json!([]),
+            )])),
             "history" => {
                 store.observe_external_read();
                 let now = self.instant(args, 0);
@@ -703,6 +737,16 @@ impl DataSource for Toodoo {
             }
             "backupExport" => self.parse_export(outcome),
             "backupImport" => self.parse_import(outcome),
+            "probeLast" => {
+                let reply = storage::response(outcome).map_err(DataError::Unavailable)?;
+                let rows = storage::result_rows(&reply, 0).map_err(DataError::Unavailable)?;
+                Ok(Answer::Now(probe_view(rows.first())))
+            }
+            "probe" => {
+                let reply = storage::response(outcome).map_err(DataError::Unavailable)?;
+                let rows = storage::result_rows(&reply, 0).map_err(DataError::Unavailable)?;
+                Ok(Answer::Now(probe_view(rows.first())))
+            }
             "history" => {
                 let reply = storage::response(outcome).map_err(DataError::Unavailable)?;
                 let now = self.instant(args, 0);
@@ -731,6 +775,43 @@ impl DataSource for Toodoo {
 
 fn answer_flag(ok: bool, message: &str) -> Value {
     Value::record(vec![Value::Bool(ok), Value::str(message)])
+}
+
+/// `ProbeView`: the last closed-UI handoff, cells `ok, message, id, title,
+/// createdAt, triggerAt, generation`.
+fn probe_view(row: Option<&Json>) -> Value {
+    let cells = match row.and_then(Json::as_array) {
+        Some(cells) => cells,
+        None => return probe_refusal("No handoff yet."),
+    };
+    if cells.len() < 5 {
+        return probe_refusal("The handoff row is incomplete.");
+    }
+    let text = |index: usize| storage::cell_text(&cells[index]).unwrap_or_default();
+    let number = |index: usize| storage::cell_int(&cells[index]).unwrap_or(0) as f64;
+    let id = text(0);
+    let title = text(1);
+    Value::record(vec![
+        Value::Bool(true),
+        Value::str(""),
+        Value::str(&id),
+        Value::str(&title),
+        Value::Number(number(2)),
+        Value::Number(number(3)),
+        Value::Number(number(4)),
+    ])
+}
+
+fn probe_refusal(message: &str) -> Value {
+    Value::record(vec![
+        Value::Bool(false),
+        Value::str(message),
+        Value::str(""),
+        Value::str(""),
+        Value::Number(0.0),
+        Value::Number(0.0),
+        Value::Number(0.0),
+    ])
 }
 
 fn number_or(value: &Value, fallback: i64) -> i64 {

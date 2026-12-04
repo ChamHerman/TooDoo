@@ -63,6 +63,15 @@ shape Reply
 // backupExport answers the whole backup as text; import answers a Reply.
 shape BackupFile
   file: string
+// #24: the last handoff a receiver wrote, read back out of SQLite.
+shape ProofView
+  ok: bool
+  message: string
+  id: string
+  title: string
+  createdAt: number
+  triggerAt: number
+  generation: number
 shape TimeNow
   epochAtZero: number
   utcOffset: number
@@ -93,6 +102,8 @@ component TooDoo
   resource history = history() with time.epochAtZero as shape History
   // The banner reads the facts the Android health check reported into SQLite.
   resource healthCheck = health() as shape HealthView
+  // The last closed-UI handoff, so a receiver's write is visible on the next launch.
+  resource probeCheck = probeLast() as shape ProofView
   derive trashed = history.items
   mutation broughtBack as shape Reply refreshes history
   derive rows = data.items.map((item) => Row(id=item.id, title=item.title, due=item.dueLabel, quiet=item.quiet))
@@ -106,6 +117,8 @@ component TooDoo
   mutation healthHidden as shape Reply refreshes healthCheck
   mutation byokSaved as shape Reply refreshes data
   mutation byokChecked as shape Reply
+  mutation probeWrote as shape ProofView refreshes probeCheck
+  derive probeNote = probeCheck.ok ? (probeCheck.title == "" ? "No handoff yet." : `Last handoff: ${probeCheck.title} · generation ${probeCheck.generation}`) : probeCheck.message
   derive byokNote = match byokSaved { case some(reply) => reply.ok ? reply.message : reply.message, case none => "" }
   derive byokCheck = match byokChecked { case some(reply) => reply.message, case none => "" }
   derive provider = ByokView(preset=data.settings.byokPreset, baseUrl=data.settings.byokBaseUrl, model=data.settings.byokModel)
@@ -136,6 +149,8 @@ component TooDoo
     send byokSaved = setByok(byokForm.preset, byokForm.baseUrl, byokForm.model)
   action checkProvider
     send byokChecked = assessByok(byokForm.baseUrl)
+  action runProbe
+    send probeWrote = probe(time.epochAtZero, "water the ferns in 20 minutes", 1)
   action clearKey
     apiKey = ""
     keyNote = "Key cleared from this screen. It is never stored in SQLite or backups."
@@ -325,3 +340,9 @@ component TooDoo
           text byokCheck testId="byok-check-note" font-size=12 color="-exact-secondary-label"
         if keyNote != ""
           text keyNote testId="byok-key-note" font-size=12 color="-exact-secondary-label"
+      column gap=8 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10 testId="probe-card"
+        text "Alarm handoff" font-size=13 color="-exact-secondary-label"
+        text "Checks that a schedule made with no screen open still lands in SQLite and comes back on the next launch." font-size=12 color="-exact-secondary-label"
+        text probeNote testId="probe-note" font-size=12
+        button press=runProbe testId="probe-run" padding=8 background-color="AccentColor" border-radius=8
+          text "Run the handoff check" font-size=13 color="light-dark(#ffffff, #000000)"

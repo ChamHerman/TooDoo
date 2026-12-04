@@ -498,6 +498,45 @@ fn a_backup_with_two_rows_of_one_id_is_refused() {
 }
 
 #[test]
+fn a_closed_ui_probe_lands_in_sqlite_and_reads_back_after_a_restart() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    app.boot();
+
+    let refused = app.call(
+        "probe",
+        vec![
+            Value::Number(NOW as f64),
+            Value::str("call mum"),
+            Value::Number(1.0),
+        ],
+    );
+    assert!(!accepted(&refused), "a line without a time is refused: {refused:?}");
+
+    let proof = app.call(
+        "probe",
+        vec![
+            Value::Number(NOW as f64),
+            Value::str("take the bins out in 20 minutes"),
+            Value::Number(4.0),
+        ],
+    );
+    let cells = fields(&proof);
+    assert_eq!(cells[0], Value::Bool(true), "{proof:?}");
+    assert_eq!(cells[3], Value::str("take the bins out"));
+    assert_eq!(cells[5], Value::Number((NOW + 20 * 60_000) as f64));
+    assert_eq!(cells[6], Value::Number(4.0));
+
+    let mut relaunched = App::open(&root);
+    relaunched.boot();
+    let last = relaunched.call("probeLast", vec![]);
+    let cells = fields(&last);
+    assert_eq!(cells[0], Value::Bool(true), "the row survives a restart: {last:?}");
+    assert_eq!(cells[3], Value::str("take the bins out"));
+    assert_eq!(cells[5], Value::Number((NOW + 20 * 60_000) as f64));
+}
+
+#[test]
 fn byok_config_persists_but_exports_never_carry_it() {
     let root = Root::new();
     let mut app = App::open(&root);
