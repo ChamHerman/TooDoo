@@ -1,13 +1,16 @@
-//! TooDoo's reminder core: schedules, quiet hours and the alarm queue.
+//! TooDoo's reminder core: schedules, quiet hours, the alarm queue and the
+//! Backup v1 codec.
 //!
 //! The crate holds no platform code and no clock of its own: every entry point
 //! takes the current instant, so the whole domain is deterministic under test.
 
+pub mod backup;
 pub mod model;
 pub mod quiet;
 pub mod schedule;
 pub mod time;
 
+pub use backup::{decode as decode_backup, encode as encode_backup, BackupError, BackupSnapshot};
 pub use model::{
     AlertMode, AnchorMode, BuiltInChime, IntervalUnit, Occurrence, Preferences, QuietHours,
     Reminder, ReminderKind, ReminderState, RetroPalette, ScheduleRule, TimezoneAnchor,
