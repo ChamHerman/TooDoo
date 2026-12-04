@@ -74,11 +74,12 @@ shape ByokForm
   preset: string
   baseUrl: string
   model: string
-shape Health
-  alarmBlocked: bool
-  batteryOff: bool
-  oem: string
-  guidance: string
+shape HealthView
+  banner: bool
+  headline: string
+  detail: string
+  codes: string
+  guide: string
 
 fn draftDue(d: Draft): string = d.recurring ? "Every day" : `${d.minutes} min from now`
 fn cardSummary(c: Card): string = c.matched == "" ? "No date found — add one" : `Understood: ${c.matched}`
@@ -89,6 +90,8 @@ component TooDoo
   resource data = boot() with time.epochAtZero as shape Snapshot
   // Trash and archived rows: a delete is undone from here, within the seven-day window.
   resource history = history() with time.epochAtZero as shape History
+  // The banner reads the facts the Android health check reported into SQLite.
+  resource healthCheck = health() as shape HealthView
   derive trashed = history.items
   mutation broughtBack as shape Reply refreshes history
   derive rows = data.items.map((item) => Row(id=item.id, title=item.title, due=item.dueLabel, quiet=item.quiet))
@@ -99,6 +102,7 @@ component TooDoo
   mutation exported as shape BackupFile refreshes data
   mutation imported as shape Reply refreshes data, history
   // BYOK: the provider preset, base URL and model persist; the key stays in the screen.
+  mutation healthHidden as shape Reply refreshes healthCheck
   mutation byokSaved as shape Reply refreshes data
   mutation byokChecked as shape Reply
   derive byokNote = match byokSaved { case some(reply) => reply.ok ? reply.message : reply.message, case none => "" }
@@ -110,10 +114,9 @@ component TooDoo
   derive writeError = match wrote { case some(reply) => reply.ok ? "" : reply.message, case none => "" }
   state draft = Draft(title="", minutes=15, recurring=false)
   state card = Card(open=false, title="", due="", matched="")
-  state health = Health(alarmBlocked=false, batteryOff=false, oem="", guidance="")
+  state showSteps = false
   // The quiet card reads the stored settings; the engine decides alert behaviour per alert.
   derive quiet = QuietView(enabled=data.settings.quietEnabled, active=false, label=`${data.settings.quietStartMinutes}–${data.settings.quietEndMinutes} min`)
-  state banner = true
   state importText = ""
   state confirmRestore = false
   state byokForm = ByokForm(preset="openrouter", baseUrl="", model="")
@@ -156,11 +159,14 @@ component TooDoo
     card = Card(open=false, title="", due="", matched="")
   action dismissCard
     card = Card(open=false, title="", due="", matched="")
+  action openSteps
+    showSteps = true
+  action closeSteps
+    showSteps = false
+  // Dismissing stores the codes the banner showed; a new problem brings it back.
   action dismissBanner
-    banner = false
-  action allowAlarms
-    health = Health(health, alarmBlocked=false)
-    banner = false
+    showSteps = false
+    send healthHidden = dismissHealth(healthCheck.codes)
   action toggleQuiet
     send quietWrote = setQuiet(not data.settings.quietEnabled, data.settings.quietStartMinutes, data.settings.quietEndMinutes, data.settings.alarmBehavior, data.settings.normalBehavior)
   action restoreRow(id: string)
@@ -190,16 +196,25 @@ component TooDoo
   view
     main testId="toodoo" display="flex" flex-direction="column" width="100%" height="100%" box-sizing="border-box" padding=16 gap=16 background-color="-exact-grouped-background" color="-exact-label" overflow-y="scroll"
       text "TooDoo" testId="toodoo-title" font-size=26 font-weight=600
-      if banner and health.alarmBlocked
-        row justify-content="space-between" align-items="center" gap=12 padding=12 background-color="light-dark(#fff4e5, #3a2a12)" border-radius=10
-          column gap=2
-            text "Alarms may not ring" font-weight=600 font-size=14
-            text health.guidance font-size=12 color="-exact-secondary-label"
-          row gap=8
-            button press=allowAlarms padding=8 background-color="AccentColor" border-radius=8
-              text "Fix" font-size=13 color="light-dark(#ffffff, #000000)"
-            button press=dismissBanner padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
-              text "Later" font-size=13
+      if healthCheck.banner
+        column gap=8 padding=12 background-color="light-dark(#fff4e5, #3a2a12)" border-radius=10 testId="health-banner"
+          row justify-content="space-between" align-items="center" gap=12
+            column gap=2
+              text healthCheck.headline testId="health-headline" font-weight=600 font-size=14
+              text healthCheck.detail font-size=12 color="-exact-secondary-label"
+            row gap=8
+              button press=openSteps testId="health-fix" padding=8 background-color="AccentColor" border-radius=8
+                text "Fix" font-size=13 color="light-dark(#ffffff, #000000)"
+              button press=dismissBanner testId="health-later" padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+                text "Later" font-size=13
+          if showSteps
+            column gap=6 padding=10 background-color="light-dark(#ffffff, #000000)" border-radius=8 testId="health-steps"
+              text "Do this on this phone" font-size=12 font-weight=600
+              text healthCheck.detail font-size=12 color="-exact-secondary-label"
+              if healthCheck.guide != ""
+                text healthCheck.guide testId="health-oem" font-size=12 color="-exact-secondary-label"
+              button press=closeSteps testId="health-steps-close" padding=6 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
+                text "Got it" font-size=12
       if card.open
         column gap=8 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10
           text card.title font-weight=600 font-size=15

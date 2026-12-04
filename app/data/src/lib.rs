@@ -37,6 +37,7 @@ use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 use toodoo_core::backup::{self, BackupSnapshot};
 use toodoo_core::byok;
+use toodoo_core::health::{self, AlarmHealth, Severity};
 use toodoo_core::model::{
     ByokConfig, ByokPreset,
     AlertMode, AnchorMode, IntervalUnit, Occurrence, Preferences, QuietAlarmBehavior, QuietHours,
@@ -493,6 +494,37 @@ impl DataSource for Toodoo {
                     json!([quiet_json(enabled, start, end, alarm, normal)]),
                 )]))
             }
+            "health" => {
+                store.observe_external_read();
+                Ok(storage::read(vec![storage::query(
+                    storage::SELECT_SETTINGS,
+                    json!([]),
+                )]))
+            }
+            "reportHealth" => {
+                let raw = args.first().and_then(Value::as_str).unwrap_or_default();
+                let facts: AlarmHealth = match serde_json::from_str(raw) {
+                    Ok(facts) => facts,
+                    Err(_) => {
+                        return Ok(Answer::Now(answer_flag(false, "Those health facts are unreadable.")));
+                    }
+                };
+                let text = serde_json::to_string(&facts)
+                    .map_err(|error| DataError::Unavailable(error.to_string()))?;
+                store.observe_external_read();
+                Ok(storage::transaction(vec![storage::execute(
+                    storage::PUT_SETTING,
+                    json!(["health_facts", text]),
+                )]))
+            }
+            "dismissHealth" => {
+                let codes = args.first().and_then(Value::as_str).unwrap_or_default();
+                store.observe_external_read();
+                Ok(storage::transaction(vec![storage::execute(
+                    storage::PUT_SETTING,
+                    json!(["health_dismissed", codes]),
+                )]))
+            }
             "setByok" => {
                 let preset = args.first().and_then(Value::as_str).unwrap_or("openai");
                 let base_url = args.get(1).and_then(Value::as_str).unwrap_or_default().trim();
@@ -542,6 +574,18 @@ impl DataSource for Toodoo {
                     Value::Bool(assessment.allowed),
                     Value::str(&message),
                 ])))
+            }
+            "health" => {
+                store.observe_external_read();
+                Ok(storage::read(vec![storage::query(storage::SELECT_SETTINGS, json!([]))]))
+            }
+            "dismissHealth" => {
+                let codes = args.first().and_then(Value::as_str).unwrap_or_default();
+                store.observe_external_read();
+                Ok(storage::transaction(vec![storage::execute(
+                    storage::PUT_SETTING,
+                    json!(["health_dismissed", codes]),
+                )]))
             }
             "backupExport" => {
                 let now = self.instant(args, 0);
@@ -637,6 +681,20 @@ impl DataSource for Toodoo {
                 Err(message) => answer_flag(false, &message),
             })),
             "act" => self.parse_act(args, outcome),
+            "health" => {
+                let reply = storage::response(outcome).map_err(DataError::Unavailable)?;
+                let rows = storage::result_rows(&reply, 0).map_err(DataError::Unavailable)?;
+                let settings = Settings::from_rows(&rows).map_err(DataError::Unavailable)?;
+                Ok(Answer::Now(health_view(&settings)))
+            }
+            "reportHealth" => Ok(Answer::Now(match storage::response(outcome) {
+                Ok(_) => answer_flag(true, "Health reported."),
+                Err(error) => answer_flag(false, &error),
+            })),
+            "dismissHealth" => Ok(Answer::Now(match storage::response(outcome) {
+                Ok(_) => answer_flag(true, "Hidden until something new needs attention."),
+                Err(error) => answer_flag(false, &error),
+            })),
             "setByok" => {
                 let message = self
                     .byok_writes
@@ -658,6 +716,8 @@ impl DataSource for Toodoo {
                     quiet: QuietHours::default(),
                     preferences: Preferences::default(),
                     byok: None,
+                    health_facts: None,
+                    health_dismissed: Vec::new(),
                 };
                 Ok(Answer::Now(
                     self.history_view(rows, &settings, now)
@@ -1010,6 +1070,8 @@ struct Settings {
     quiet: QuietHours,
     preferences: Preferences,
     byok: Option<ByokConfig>,
+    health_facts: Option<AlarmHealth>,
+    health_dismissed: Vec<String>,
 }
 
 impl Settings {
@@ -1019,6 +1081,8 @@ impl Settings {
             quiet: QuietHours::default(),
             preferences: Preferences::default(),
             byok: None,
+            health_facts: None,
+            health_dismissed: Vec::new(),
         };
         for row in rows {
             let cells = row
@@ -1041,6 +1105,18 @@ impl Settings {
                     if let Ok(byok) = serde_json::from_str::<ByokConfig>(&value) {
                         settings.byok = Some(byok);
                     }
+                }
+                "health_facts" => {
+                    if let Ok(facts) = serde_json::from_str::<AlarmHealth>(&value) {
+                        settings.health_facts = Some(facts);
+                    }
+                }
+                "health_dismissed" => {
+                    settings.health_dismissed = value
+                        .split(',')
+                        .filter(|code| !code.is_empty())
+                        .map(str::to_owned)
+                        .collect();
                 }
                 _ => {}
             }
@@ -1120,4 +1196,41 @@ fn byok_preset_from_name(name: &str) -> Option<ByokPreset> {
         "custom" => Some(ByokPreset::Custom),
         _ => None,
     }
+}
+
+/// The banner reads the facts the native check wrote and drops the codes the
+/// person dismissed; a new problem brings the banner back.
+fn health_view(settings: &Settings) -> Value {
+    let Some(facts) = &settings.health_facts else {
+        return Value::record(vec![
+            Value::Bool(false),
+            Value::str(""),
+            Value::str(""),
+            Value::str(""),
+            Value::str(""),
+        ]);
+    };
+    let findings = health::evaluate(facts);
+    let visible: Vec<_> = findings
+        .iter()
+        .filter(|finding| !settings.health_dismissed.iter().any(|code| code == finding.code))
+        .collect();
+    let banner = visible.iter().any(|finding| finding.severity != Severity::Info);
+    let codes = visible
+        .iter()
+        .map(|finding| finding.code)
+        .collect::<Vec<_>>()
+        .join(",");
+    let guide = health::oem_guidance(&facts.manufacturer).unwrap_or("");
+    let (headline, detail) = match visible.first() {
+        Some(finding) => (finding.title.clone(), finding.body.clone()),
+        None => (String::new(), String::new()),
+    };
+    Value::record(vec![
+        Value::Bool(banner),
+        Value::str(&headline),
+        Value::str(&detail),
+        Value::str(&codes),
+        Value::str(guide),
+    ])
 }

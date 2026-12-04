@@ -81,3 +81,8 @@ test "a saved provider shows in the card"
   clock settle
   expect text "byok-note" == "Provider saved."
   expect text "byok-saved" == "Saved: openrouter · https://openrouter.ai/api · claude"
+
+test "the health banner stays hidden without reported facts"
+  clock data
+  clock settle
+  expect tree missing "health-banner"

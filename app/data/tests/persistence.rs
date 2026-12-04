@@ -552,3 +552,83 @@ fn a_live_rule_survives_a_history_read_and_the_next_export() {
     assert_eq!(rules.len(), 1, "a live rule survives a history read: {exported}");
     assert_eq!(rules[0]["reminder_id"], "rem-flutter-1");
 }
+
+fn health_of(app: &mut App) -> Vec<Value> {
+    let reply = app.call("health", vec![]);
+    fields(&reply).to_vec()
+}
+
+#[test]
+fn without_reported_facts_the_banner_stays_hidden() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    let health = health_of(&mut app);
+    assert_eq!(health[0], Value::Bool(false), "{health:?}");
+    assert_eq!(health[1], Value::str(""));
+}
+
+#[test]
+fn denied_notifications_show_a_banner_that_dismissing_hides_until_a_new_problem() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+
+    let facts = serde_json::json!({
+        "exact_alarm_permitted": true,
+        "notifications_enabled": false,
+        "battery_unrestricted": true,
+        "manufacturer": "Google",
+        "sdk_int": 34
+    });
+    let reported = app.call("reportHealth", vec![Value::str(&facts.to_string())]);
+    assert!(accepted(&reported), "{reported:?}");
+
+    let health = health_of(&mut app);
+    assert_eq!(health[0], Value::Bool(true), "banner shows: {health:?}");
+    assert_eq!(health[1], Value::str("Notifications are off"));
+    assert_eq!(health[3], Value::str("notifications_off"));
+
+    let dismissed = app.call("dismissHealth", vec![Value::str("notifications_off")]);
+    assert!(accepted(&dismissed), "{dismissed:?}");
+    assert_eq!(health_of(&mut app)[0], Value::Bool(false), "dismissed hides it");
+
+    let relaunched = App::open(&root);
+    let mut relaunched = relaunched;
+    assert_eq!(health_of(&mut relaunched)[0], Value::Bool(false), "stays hidden");
+
+    let worse = serde_json::json!({
+        "exact_alarm_permitted": false,
+        "notifications_enabled": false,
+        "battery_unrestricted": false,
+        "manufacturer": "Xiaomi",
+        "sdk_int": 34
+    });
+    let reported = relaunched.call("reportHealth", vec![Value::str(&worse.to_string())]);
+    assert!(accepted(&reported), "{reported:?}");
+    let health = health_of(&mut relaunched);
+    assert_eq!(health[0], Value::Bool(true), "a new problem returns: {health:?}");
+    assert_eq!(health[1], Value::str("Alarms may be delayed"));
+    assert!(
+        health[4].as_str().unwrap().contains("Autostart"),
+        "the Xiaomi steps come with the banner: {health:?}"
+    );
+}
+
+#[test]
+fn an_oem_tip_alone_never_raises_the_banner() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    let facts = serde_json::json!({
+        "exact_alarm_permitted": true,
+        "notifications_enabled": true,
+        "battery_unrestricted": true,
+        "manufacturer": "Samsung",
+        "sdk_int": 34
+    });
+    assert!(accepted(&app.call("reportHealth", vec![Value::str(&facts.to_string())])));
+    let health = health_of(&mut app);
+    assert_eq!(health[0], Value::Bool(false), "{health:?}");
+    assert_eq!(health[3], Value::str("oem_battery_manager"), "the tip is available");
+}
