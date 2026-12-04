@@ -5,6 +5,7 @@
 //! takes the current instant, so the whole domain is deterministic under test.
 
 pub mod backup;
+pub mod byok;
 pub mod health;
 pub mod model;
 pub mod quick;
@@ -14,8 +15,9 @@ pub mod time;
 
 pub use backup::{decode as decode_backup, encode as encode_backup, BackupError, BackupSnapshot};
 pub use model::{
-    AlertMode, AnchorMode, BuiltInChime, IntervalUnit, Occurrence, Preferences, QuietHours,
-    Reminder, ReminderKind, ReminderState, RetroPalette, ScheduleRule, TimezoneAnchor,
+    AlertMode, AnchorMode, BuiltInChime, ByokConfig, ByokPreset, IntervalUnit, ModelError,
+    Occurrence, Preferences, QuietHours, Reminder, ReminderKind, ReminderState, RetroPalette,
+    ScheduleRule, TimezoneAnchor,
 };
 pub use quiet::{build_queue, Delivery, QueueCard, QueueItem};
 pub use schedule::{coalesce_missed, next_after, MissedWindow};
