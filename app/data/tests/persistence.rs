@@ -527,13 +527,26 @@ fn a_closed_ui_probe_lands_in_sqlite_and_reads_back_after_a_restart() {
     assert_eq!(cells[5], Value::Number((NOW + 20 * 60_000) as f64));
     assert_eq!(cells[6], Value::Number(4.0));
 
+    let again = app.call(
+        "probe",
+        vec![
+            Value::Number(NOW as f64),
+            Value::str("book the dentist in 30 minutes"),
+            Value::Number(4.0),
+        ],
+    );
+    assert!(
+        accepted(&again),
+        "a second handoff at the same instant lands too: {again:?}"
+    );
+
     let mut relaunched = App::open(&root);
     relaunched.boot();
     let last = relaunched.call("probeLast", vec![]);
     let cells = fields(&last);
     assert_eq!(cells[0], Value::Bool(true), "the row survives a restart: {last:?}");
-    assert_eq!(cells[3], Value::str("take the bins out"));
-    assert_eq!(cells[5], Value::Number((NOW + 20 * 60_000) as f64));
+    assert_eq!(cells[3], Value::str("book the dentist"));
+    assert_eq!(cells[5], Value::Number((NOW + 30 * 60_000) as f64));
 }
 
 #[test]
@@ -635,7 +648,16 @@ fn denied_notifications_show_a_banner_that_dismissing_hides_until_a_new_problem(
 
     let relaunched = App::open(&root);
     let mut relaunched = relaunched;
-    assert_eq!(health_of(&mut relaunched)[0], Value::Bool(false), "stays hidden");
+    let after_restart = health_of(&mut relaunched);
+    assert_eq!(after_restart[0], Value::Bool(false), "stays hidden");
+    assert_eq!(
+        after_restart[3], Value::str(""),
+        "no undismissed finding is left: {after_restart:?}"
+    );
+    assert_eq!(
+        after_restart[5], Value::str("notifications_off"),
+        "the dismissal survived the restart: {after_restart:?}"
+    );
 
     let worse = serde_json::json!({
         "exact_alarm_permitted": false,
@@ -652,6 +674,74 @@ fn denied_notifications_show_a_banner_that_dismissing_hides_until_a_new_problem(
     assert!(
         health[4].as_str().unwrap().contains("Autostart"),
         "the Xiaomi steps come with the banner: {health:?}"
+    );
+}
+
+#[test]
+fn a_second_dismissal_merges_with_the_first_and_only_a_new_code_returns() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    app.boot();
+
+    let facts = serde_json::json!({
+        "exact_alarm_permitted": false,
+        "notifications_enabled": false,
+        "battery_unrestricted": true,
+        "manufacturer": "Google",
+        "sdk_int": 34
+    });
+    let reported = app.call("reportHealth", vec![Value::str(&facts.to_string())]);
+    assert!(accepted(&reported), "{reported:?}");
+    let health = health_of(&mut app);
+    assert_eq!(health[0], Value::Bool(true), "two problems show: {health:?}");
+    assert!(
+        health[3].as_str().unwrap().contains("notifications_off")
+            && health[3].as_str().unwrap().contains("exact_alarm_denied"),
+        "both codes are reported: {health:?}"
+    );
+
+    let first = app.call(
+        "dismissHealth",
+        vec![Value::str("notifications_off"), Value::str("")],
+    );
+    assert!(accepted(&first), "{first:?}");
+    assert_eq!(
+        health_of(&mut app)[0],
+        Value::Bool(true),
+        "the other problem still shows"
+    );
+
+    let second = app.call(
+        "dismissHealth",
+        vec![
+            Value::str("exact_alarm_denied"),
+            Value::str("notifications_off"),
+        ],
+    );
+    assert!(accepted(&second), "{second:?}");
+    let hidden = health_of(&mut app);
+    assert_eq!(hidden[0], Value::Bool(false), "both are dismissed: {hidden:?}");
+    let dismissed = hidden[5].as_str().unwrap_or_default();
+    assert!(
+        dismissed.split(',').any(|code| code == "notifications_off")
+            && dismissed.split(',').any(|code| code == "exact_alarm_denied"),
+        "the second dismissal merged instead of replacing: {hidden:?}"
+    );
+
+    let oem = serde_json::json!({
+        "exact_alarm_permitted": false,
+        "notifications_enabled": false,
+        "battery_unrestricted": false,
+        "manufacturer": "Xiaomi",
+        "sdk_int": 34
+    });
+    let reported = app.call("reportHealth", vec![Value::str(&oem.to_string())]);
+    assert!(accepted(&reported), "{reported:?}");
+    let again = health_of(&mut app);
+    assert_eq!(again[0], Value::Bool(true), "a new code returns: {again:?}");
+    assert!(
+        again[3].as_str().unwrap().contains("oem_battery_manager"),
+        "the new code is named: {again:?}"
     );
 }
 

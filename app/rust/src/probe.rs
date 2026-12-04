@@ -11,9 +11,12 @@ use crate::model::Reminder;
 use crate::quick::{parse_quick, ParseOutcome};
 use crate::time::Millis;
 
-/// The proof table the receiver writes and the next launch reads.
+/// The proof table the receiver writes and the next launch reads. `id` labels
+/// the handoff; `seq` is the row identity, so two handoffs taken at the same
+/// instant both land instead of colliding on a primary key.
 pub const PROOF_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS probe_proof (
-    id TEXT PRIMARY KEY NOT NULL,
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL,
     title TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     trigger_at INTEGER NOT NULL,
@@ -25,7 +28,7 @@ pub const PROOF_INSERT_SQL: &str =
 
 /// Newest first: the proof screen shows the last handoff the phone made.
 pub const PROOF_LAST_SQL: &str =
-    "SELECT id, title, created_at, trigger_at, generation FROM probe_proof ORDER BY rowid DESC LIMIT 1";
+    "SELECT id, title, created_at, trigger_at, generation FROM probe_proof ORDER BY seq DESC LIMIT 1";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TriggerProof {
@@ -54,8 +57,8 @@ impl std::fmt::Display for ProbeError {
 }
 
 /// Schedules one line exactly as the add path does and keeps the proof that
-/// the handoff happened. `generation` is the caller's monotonic token; a
-/// receiver that presents an older token is refused by `alarm::is_current`.
+/// the handoff happened. `generation` is the caller's monotonic token; an
+/// alarm that presents an older token is refused by `alarm::ArmState::accepts`.
 pub fn from_line(
     now: Millis,
     line: &str,
