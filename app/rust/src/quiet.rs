@@ -177,7 +177,12 @@ pub fn build_queue(reminders: &[Reminder], now: Millis, window_ms: Millis) -> Ve
             sticky: reminder.sticky,
         };
         match cards.last_mut() {
-            Some(card) if at - card.window_start <= window_ms => card.items.push(item),
+            Some(card)
+                if card.items[0].alert_mode == item.alert_mode
+                    && at - card.window_start <= window_ms =>
+            {
+                card.items.push(item)
+            }
             _ => cards.push(QueueCard { window_start: at, items: vec![item] }),
         }
     }
@@ -230,7 +235,7 @@ pub fn next_wake(reminders: &[Reminder], now: Millis) -> Option<Millis> {
 /// Nags only run while a reminder is still unresolved.
 pub fn nag_due(reminder: &Reminder, now: Millis) -> bool {
     reminder.next_nag_at.is_some_and(|at| at <= now)
-        && matches!(reminder.state, ReminderState::Due | ReminderState::Snoozed)
+        && reminder.state == ReminderState::Due
         && reminder.nags_sent_count < reminder.follow_up_nag_max_count
 }
 

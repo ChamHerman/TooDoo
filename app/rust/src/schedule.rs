@@ -95,13 +95,32 @@ pub fn next_after(reminder: &Reminder, rule: &ScheduleRule, after: Millis) -> Op
         anchor
     } else {
         match rule.anchor_mode {
-            AnchorMode::FixedClock => {
-                // Walk forward from the anchor in whole steps until past `after`.
-                let step = rule.interval_unit.step_millis(rule.interval_value)?;
-                let elapsed = after - anchor;
-                let jumps = elapsed / step + 1;
-                anchor + jumps * step
-            }
+            AnchorMode::FixedClock => match rule.interval_unit {
+                IntervalUnit::Months => {
+                    // Calendar months, counted from the anchor day so a short
+                    // month never shifts the later months.
+                    let base_day = time::day_index(anchor, offset);
+                    let minute = time::minute_of_day(anchor, offset);
+                    let mut months = 1i64;
+                    let mut candidate = anchor;
+                    while candidate <= after {
+                        candidate =
+                            time::add_months(base_day, months * rule.interval_value as i64, minute, offset);
+                        months += 1;
+                        if months > 1_200 {
+                            return None;
+                        }
+                    }
+                    candidate
+                }
+                _ => {
+                    // Walk forward from the anchor in whole steps until past `after`.
+                    let step = rule.interval_unit.step_millis(rule.interval_value)?;
+                    let elapsed = after - anchor;
+                    let jumps = elapsed / step + 1;
+                    anchor + jumps * step
+                }
+            },
             AnchorMode::AfterCompletion => {
                 add_interval(after, rule, after, offset)?
             }

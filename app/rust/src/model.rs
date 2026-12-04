@@ -186,7 +186,8 @@ impl Reminder {
     }
 
     pub fn is_live(&self) -> bool {
-        self.deleted_at.is_none() && self.state != ReminderState::Deleted
+        self.deleted_at.is_none()
+            && !matches!(self.state, ReminderState::Deleted | ReminderState::Archived)
     }
 
     pub fn snooze(&mut self, until: Millis, now: Millis) -> Result<(), ModelError> {

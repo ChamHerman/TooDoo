@@ -167,17 +167,26 @@ pub fn parse_quick(input: &str, now: Millis, offset_minutes: i32) -> ParseOutcom
 
     // "every day at 8am" / "every 2 hours"
     if let Some(index) = find_sequence(&words, &["every"]) {
-        if let Some((consumed_until, value, unit)) = read_recurrence(&words, index) {
+        if let Some((consumed_until, value, unit, weekday)) = read_recurrence(&words, index) {
             kind = ReminderKind::Recurring;
             interval = Some((value, unit));
             matched.push(words[index..consumed_until].iter().map(|w| w.lower.clone()).collect::<Vec<_>>().join(" "));
             remove.extend(index..consumed_until);
             // "at 8am" may follow the interval.
-            if let Some((at_index, until, clock)) = read_at(&words, consumed_until) {
-                trigger_at = Some(instant_for_clock(clock, 0, now, offset_minutes));
+            let clock = if let Some((at_index, until, clock)) = read_at(&words, consumed_until) {
                 matched.push(words[at_index..until].iter().map(|w| w.lower.clone()).collect::<Vec<_>>().join(" "));
                 remove.extend(at_index..until);
-            }
+                Some(clock)
+            } else {
+                None
+            };
+            trigger_at = match (weekday, clock) {
+                (Some(target), Some(clock)) => Some(next_weekday_at(target, clock, now, offset_minutes)),
+                // "every monday" with no clock rings at 09:00 on that day.
+                (Some(target), None) => Some(next_weekday_at(target, (9, 0), now, offset_minutes)),
+                (None, Some(clock)) => Some(instant_for_clock(clock, 0, now, offset_minutes)),
+                (None, None) => None,
+            };
         }
     }
 
@@ -233,22 +242,36 @@ pub fn parse_quick(input: &str, now: Millis, offset_minutes: i32) -> ParseOutcom
     })
 }
 
-/// Reads "day" | "2 hours" | "monday" after an "every" word.
-fn read_recurrence(words: &[Word], index: usize) -> Option<(usize, u32, IntervalUnit)> {
+/// Reads "day" | "2 hours" | "monday" after an "every" word. A weekday comes
+/// back as 0 = Monday so the caller can aim the first occurrence at it.
+fn read_recurrence(words: &[Word], index: usize) -> Option<(usize, u32, IntervalUnit, Option<u32>)> {
     const WEEKDAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
     let mut cursor = index + 1;
     let first = words.get(cursor)?.lower.as_str();
     if let Some(unit) = unit_of(first) {
-        return Some((cursor + 1, 1, unit));
+        return Some((cursor + 1, 1, unit, None));
     }
     if let Some(weekday) = WEEKDAYS.iter().position(|day| *day == first) {
-        let _ = weekday;
-        return Some((cursor + 1, 1, IntervalUnit::Weeks));
+        return Some((cursor + 1, 1, IntervalUnit::Weeks, Some(weekday as u32)));
     }
     let amount: u32 = first.parse().ok()?;
     cursor += 1;
     let unit = unit_of(words.get(cursor)?.lower.as_str())?;
-    Some((cursor + 1, amount.max(1), unit))
+    Some((cursor + 1, amount.max(1), unit, None))
+}
+
+/// The next instant at `clock` on `target` (0 = Monday), today included when
+/// the clock has not passed yet.
+fn next_weekday_at(target: u32, clock: (u32, u32), now: Millis, offset_minutes: i32) -> Millis {
+    let today = time::day_index(now, offset_minutes);
+    let mut ahead = (target as i64 - time::weekday(today) as i64).rem_euclid(7);
+    let minute = clock.0 * 60 + clock.1;
+    let mut candidate = time::instant_of(today + ahead, minute, offset_minutes);
+    if candidate <= now {
+        ahead += 7;
+        candidate = time::instant_of(today + ahead, minute, offset_minutes);
+    }
+    candidate
 }
 
 /// Reads "at HH:MM" starting at or after `from`.
@@ -276,7 +299,12 @@ fn read_clock_phrase(words: &[Word]) -> Option<(usize, usize, (u32, u32), i64)> 
     } else {
         0
     };
-    let start = if shift == 1 { at_index - 1 } else { at_index };
+    // "today" is consumed too, so it never stays in the title.
+    let start = if at_index >= 1 && matches!(words[at_index - 1].lower.as_str(), "tomorrow" | "today") {
+        at_index - 1
+    } else {
+        at_index
+    };
     Some((start, at_index + 2, clock, shift))
 }
 
