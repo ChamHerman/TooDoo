@@ -55,3 +55,4 @@ app.*.map.json
 # Rust core build output and the machine-local crates mirror config
 /app/rust/target/
 /app/rust/.cargo/
+/app/target/

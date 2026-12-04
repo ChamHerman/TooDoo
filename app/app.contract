@@ -30,12 +30,43 @@ shape QuietView
   enabled: bool
   active: bool
   label: string
+// A stored reminder as app/data answers it; the list derives Row from these.
+shape ItemRow
+  id: string
+  title: string
+  kind: string
+  state: string
+  dueMillis: number
+  dueLabel: string
+  quiet: bool
+  sticky: bool
+shape SettingRow
+  key: string
+  value: string
+// The one answer boot and snapshot give: the live list and the settings rows.
+shape Snapshot
+  items: ItemRow[]
+  settings: SettingRow[]
+// add and act answer a flag and the message to show when it is false.
+shape Reply
+  ok: bool
+  message: string
+shape TimeNow
+  epochAtZero: number
+  utcOffset: number
 
 fn draftDue(d: Draft): string = d.recurring ? "Every day" : `${d.minutes} min from now`
 fn cardSummary(c: Card): string = c.matched == "" ? "No date found — add one" : `Understood: ${c.matched}`
 
 component TooDoo
-  state rows: Row[] = []
+  // The engine is the app's Rust data module; every list row is its answer, never local state.
+  resource time = exactTime() as shape TimeNow
+  resource data = boot() with time.epochAtZero as shape Snapshot
+  derive rows = data.items.map((item) => Row(id=item.id, title=item.title, due=item.dueLabel, quiet=item.quiet))
+  // A write lands in SQLite first; the refresh re-reads it, so the list never shows a row that failed.
+  mutation wrote as shape Reply refreshes data
+  // The last refusal, under the quick-add field until the next write succeeds.
+  derive writeError = match wrote { case some(reply) => reply.ok ? "" : reply.message, case none => "" }
   state draft = Draft(title="", minutes=15, recurring=false)
   state card = Card(open=false, title="", due="", matched="")
   state health = Health(alarmBlocked=false, batteryOff=false, oem="", guidance="")
@@ -53,12 +84,12 @@ component TooDoo
     card = Card(open=true, title=value, due="", matched="")
   action addDraft
     if draft.title != ""
-      rows = rows.concat([Row(id=`${rows.length}`, title=draft.title, due=draftDue(draft), quiet=quiet.active)])
+      send wrote = add(draft.title + draftDue(draft), time.epochAtZero)
       draft = Draft(title="", minutes=15, recurring=false)
       card = Card(open=false, title="", due="", matched="")
   action confirmCard
     if card.title != ""
-      rows = rows.concat([Row(id=`${rows.length}`, title=card.title, due=cardSummary(card), quiet=quiet.active)])
+      send wrote = add(card.title, time.epochAtZero)
     card = Card(open=false, title="", due="", matched="")
   action dismissCard
     card = Card(open=false, title="", due="", matched="")
@@ -72,7 +103,7 @@ component TooDoo
 
   view
     main testId="toodoo" display="flex" flex-direction="column" width="100%" height="100%" box-sizing="border-box" padding=16 gap=16 background-color="-exact-grouped-background" color="-exact-label" overflow-y="scroll"
-      text "TooDoo" font-size=26 font-weight=600
+      text "TooDoo" testId="toodoo-title" font-size=26 font-weight=600
       if banner and health.alarmBlocked
         row justify-content="space-between" align-items="center" gap=12 padding=12 background-color="light-dark(#fff4e5, #3a2a12)" border-radius=10
           column gap=2
@@ -94,7 +125,12 @@ component TooDoo
               text "Discard" font-size=13
       column gap=8
         text "Quick add" font-size=13 color="-exact-secondary-label"
-        input appearance="none" value=draft.title input=quickAdd placeholder="Ring me at 7 for the standup" aria-label="Quick add" testId="quick-line" width="100%" box-sizing="border-box" padding=10 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=9
+        row gap=8 align-items="center"
+          input appearance="none" value=draft.title input=quickAdd placeholder="Ring me at 7 for the standup" aria-label="Quick add" testId="quick-line" flex=1 width="100%" box-sizing="border-box" padding=10 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=9
+          button press=addDraft testId="quick-add" padding=10 background-color="AccentColor" border-radius=9
+            text "Add" font-size=13 color="light-dark(#ffffff, #000000)"
+        if writeError != ""
+          text writeError testId="quick-error" font-size=12 color="light-dark(#8a1c1c, #ff9c9c)"
       column gap=8
         text "New reminder" font-size=13 color="-exact-secondary-label"
         input appearance="none" value=draft.title input=changeTitle placeholder="Title" aria-label="Reminder title" testId="draft-title" width="100%" box-sizing="border-box" padding=10 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=9
@@ -102,7 +138,7 @@ component TooDoo
           text draftDue(draft) font-size=13
           button press=toggleRecurring padding=8 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=8
             text (draft.recurring ? "Daily" : "One-shot") font-size=13
-          button press=addDraft disabled=(draft.title == "") padding=8 background-color="AccentColor" border-radius=8
+          button press=addDraft testId="draft-add" disabled=(draft.title == "") padding=8 background-color="AccentColor" border-radius=8
             text "Add" font-size=13 color="light-dark(#ffffff, #000000)"
       row justify-content="space-between" align-items="center" gap=12
         text "Quiet hours" font-size=13 color="-exact-secondary-label"
@@ -110,7 +146,7 @@ component TooDoo
           text (quiet.enabled ? quiet.label : "Off") font-size=13
       column gap=8
         if rows.length == 0
-          text "Nothing scheduled yet." font-size=13 color="-exact-secondary-label"
+          text "Nothing scheduled yet." testId="empty-list" font-size=13 color="-exact-secondary-label"
         else
           for row in rows key=row.id
             row justify-content="space-between" align-items="center" gap=12 padding=12 border-style="solid" border-width=1 border-color="-exact-separator" border-radius=10

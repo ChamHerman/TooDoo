@@ -1,0 +1,271 @@
+//! Real portable SQLite execution for the TooDoo data module: a fresh
+//! database, an app restart on the same file, and reminder transitions.
+
+use exact_data_host::Storage;
+use exact_plan::Value;
+use exact_runner::{Answer, DataSource, Dispatch, Outcome, Reply, Work};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use toodoo_core::time::Millis;
+use toodoo_data::{Toodoo, GRANTS};
+
+const NOW: Millis = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+
+struct Root(PathBuf);
+impl Root {
+    fn new() -> Self {
+        ibex2_sqlite::link();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Self(std::env::temp_dir().join(format!(
+            "toodoo-data-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+}
+impl Drop for Root {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+}
+
+struct App {
+    data: Storage<Toodoo>,
+    store: exact_runner::Store,
+    requests: usize,
+}
+impl App {
+    fn open(root: &Root) -> Self {
+        let mut data = Storage::new(Toodoo::with_clock(NOW));
+        data.configure_storage(
+            root.0.join("data"),
+            root.0.join("cache"),
+            root.0.join("temporary"),
+        )
+        .unwrap();
+        data.activate().unwrap();
+        Self {
+            data,
+            store: exact_runner::Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new()),
+            requests: 0,
+        }
+    }
+
+    fn work(&mut self, answer: Answer) -> Work {
+        let Answer::Later(request) = answer else {
+            panic!("expected storage request")
+        };
+        assert!(request.url.is_empty(), "the data module works offline");
+        self.requests += 1;
+        match self
+            .data
+            .dispatch(request.continuation.unwrap(), &self.store)
+        {
+            Dispatch::Run(work) => work,
+            _ => panic!("expected native storage work"),
+        }
+    }
+
+    fn finish(&mut self, source: &str, args: &[Value], mut answer: Answer) -> Value {
+        for _ in 0..20 {
+            match answer {
+                Answer::Now(value) => return value,
+                Answer::Later(_) => {
+                    let outcome = run(self.work(answer));
+                    answer = self
+                        .data
+                        .parse(&mut self.store, source, args, outcome)
+                        .unwrap();
+                }
+            }
+        }
+        panic!("{source} did not settle");
+    }
+
+    fn call(&mut self, source: &str, args: Vec<Value>) -> Value {
+        let answer = self.data.answer(&mut self.store, source, &args).unwrap();
+        self.finish(source, &args, answer)
+    }
+
+    fn boot(&mut self) -> Value {
+        self.call("boot", Vec::new())
+    }
+
+    fn snapshot(&mut self) -> Value {
+        self.call("snapshot", Vec::new())
+    }
+
+    fn add(&mut self, text: &str) -> Value {
+        self.call("add", vec![Value::str(text)])
+    }
+
+    fn act(&mut self, id: &str, verb: &str) -> Value {
+        self.call("act", vec![Value::str(id), Value::str(verb)])
+    }
+}
+
+fn run(work: Work) -> Outcome {
+    match work {
+        Work::HttpResponse(_) => panic!("the data module makes no HTTP requests"),
+        Work::Now(work) => std::thread::spawn(work).join().unwrap(),
+        Work::Later(hand) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            hand(Reply::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }));
+            rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap()
+        }
+    }
+}
+
+fn fields(value: &Value) -> &[Value] {
+    let Value::Record(fields) = value else {
+        panic!("expected record: {value:?}")
+    };
+    fields
+}
+
+fn list(value: &Value) -> &[Value] {
+    let Value::List(items) = value else {
+        panic!("expected list: {value:?}")
+    };
+    items
+}
+
+fn items(loaded: &Value) -> &[Value] {
+    list(&fields(loaded)[0])
+}
+
+fn settings(loaded: &Value) -> &[Value] {
+    fields(&fields(loaded)[1])
+}
+
+fn accepted(value: &Value) -> bool {
+    fields(value)[0] == Value::Bool(true)
+}
+
+fn item_id(item: &Value) -> String {
+    fields(item)[0].as_str().unwrap().to_owned()
+}
+
+fn item_title(item: &Value) -> &str {
+    fields(item)[1].as_str().unwrap()
+}
+
+fn item_state(item: &Value) -> &str {
+    fields(item)[3].as_str().unwrap()
+}
+
+fn item_due(item: &Value) -> Millis {
+    fields(item)[4].as_number().unwrap() as Millis
+}
+
+#[test]
+fn boot_on_a_fresh_database_creates_the_schema_and_answers_empty() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+
+    let loaded = app.boot();
+
+    assert!(items(&loaded).is_empty(), "{loaded:?}");
+    let settings = settings(&loaded);
+    assert_eq!(settings.len(), 7, "{settings:?}");
+    assert_eq!(settings[0], Value::Number(1.0), "schema version");
+    assert_eq!(settings[1], Value::Bool(false), "quiet hours start disabled");
+}
+
+#[test]
+fn add_survives_a_restart_on_the_same_database_file() {
+    let root = Root::new();
+    {
+        let mut app = App::open(&root);
+        assert!(items(&app.boot()).is_empty());
+        let added = app.add("Water the plants in 20 minutes");
+        assert!(accepted(&added), "{added:?}");
+    }
+
+    let mut relaunched = App::open(&root);
+    let loaded = relaunched.boot();
+    let items = items(&loaded);
+    assert_eq!(items.len(), 1, "{loaded:?}");
+
+    let item = &items[0];
+    assert_eq!(item_title(item), "Water the plants");
+    assert_eq!(fields(item)[2].as_str(), Some("countdown"));
+    assert_eq!(item_state(item), "scheduled");
+    assert!(
+        item_due(item) > NOW,
+        "due {} should be after {NOW}",
+        item_due(item)
+    );
+    assert_eq!(fields(item)[5].as_str(), Some("in 20 min"));
+    assert_eq!(fields(item)[6], Value::Bool(false));
+    assert_eq!(fields(item)[7], Value::Bool(false));
+}
+
+#[test]
+fn done_removes_the_reminder_from_the_live_list_across_a_restart() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    assert!(accepted(&app.add("Water the plants in 20 minutes")));
+    let loaded = app.boot();
+    let id = item_id(&items(&loaded)[0]);
+
+    let done = app.act(&id, "done");
+    assert!(accepted(&done), "{done:?}");
+    assert!(items(&app.snapshot()).is_empty());
+
+    let mut relaunched = App::open(&root);
+    assert!(items(&relaunched.boot()).is_empty());
+}
+
+#[test]
+fn snooze_keeps_the_reminder_live_and_moves_it_later() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+    assert!(items(&app.boot()).is_empty());
+    assert!(accepted(&app.add("Water the plants in 20 minutes")));
+    let loaded = app.boot();
+    let item = &items(&loaded)[0];
+    let id = item_id(item);
+    let before = item_due(item);
+
+    let snoozed = app.act(&id, "snooze");
+    assert!(accepted(&snoozed), "{snoozed:?}");
+
+    let loaded = app.snapshot();
+    let items = items(&loaded);
+    assert_eq!(items.len(), 1, "{loaded:?}");
+    assert_eq!(item_state(&items[0]), "snoozed");
+    assert!(
+        item_due(&items[0]) > before,
+        "snoozed due {} should be after {before}",
+        item_due(&items[0])
+    );
+}
+
+#[test]
+fn a_second_boot_is_idempotent() {
+    let root = Root::new();
+    let mut app = App::open(&root);
+
+    let first = app.boot();
+    let second = app.boot();
+    assert!(items(&first).is_empty());
+    assert!(items(&second).is_empty());
+    assert_eq!(settings(&first)[0], Value::Number(1.0));
+
+    assert!(accepted(&app.add("Water the plants in 20 minutes")));
+    let third = app.boot();
+    let fourth = app.boot();
+    assert_eq!(items(&third).len(), 1, "{third:?}");
+    assert_eq!(items(&fourth).len(), 1, "{fourth:?}");
+    assert_eq!(item_id(&items(&third)[0]), item_id(&items(&fourth)[0]));
+}

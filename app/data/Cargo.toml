@@ -1,0 +1,18 @@
+[package]
+name = "toodoo-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "TooDoo's portable SQLite data module"
+
+[dependencies]
+exact-data.workspace = true
+exact-plan.workspace = true
+exact-runner.workspace = true
+serde_json.workspace = true
+toodoo-core = { path = "../rust" }
+
+[dev-dependencies]
+exact-data-host.workspace = true
+ibex2-sqlite.workspace = true

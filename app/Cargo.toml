@@ -1,0 +1,24 @@
+[workspace]
+members = ["data", "rust"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+exact-runner = { path = "../.exact-toolchain/exact/runner" }
+exact-plan = { path = "../.exact-toolchain/exact/plan" }
+exact-data = { path = "../.exact-toolchain/exact/data" }
+exact-data-host = { path = "../.exact-toolchain/exact/data/host" }
+ibex2-sqlite = { path = "../.exact-toolchain/exact/vendor/ibex/crates/ibex2-sqlite" }
+serde_json = "1"
+
+[patch.crates-io]
+accesskit_windows = { path = "../.exact-toolchain/exact/vendor/accesskit-windows" }
+taffy = { path = "../.exact-toolchain/exact/vendor/taffy" }
+parley = { path = "../.exact-toolchain/exact/vendor/parley" }
+fontique = { path = "../.exact-toolchain/exact/vendor/fontique" }
+wgpu-hal = { path = "../.exact-toolchain/exact/vendor/wgpu-hal" }

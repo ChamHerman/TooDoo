@@ -9,6 +9,13 @@
     "id": "com.toodoo.app",
     "name": "TooDoo"
   },
+  "rust": {
+    "mode": "off",
+    "data": {
+      "crate": "toodoo-data",
+      "type": "toodoo_data::Toodoo"
+    }
+  },
   "host": {
     "ios": {
       "minimumOS": "17.0",
